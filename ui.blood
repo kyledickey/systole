@@ -25,6 +25,13 @@ priv struct Probe {
     priv unit: str = ""
     priv open: u64 = 0
 }
+/// What the details pane shows about one service.
+priv struct UnitProbe {
+    priv id: str = ""
+    priv at: u64 = 0
+    priv pids: Vec<u64> = []
+    priv logs: Vec<str> = []
+}
 priv struct State {
     priv ms: u64 = 250
     priv zoom: u64 = 2
@@ -41,6 +48,17 @@ priv struct State {
     priv custom: Vec<Palette> = []
     priv path: str = ""
 
+    /// 0 processes, 1 services, 2 network by app.
+    priv view: u64 = 0
+    priv row: str = ""
+    priv at: u64 = 0
+    priv unit: UnitProbe = UnitProbe {}
+    /// A service change waiting for a yes, then for the main loop.
+    priv order: str = ""
+    priv ordered: bool = false
+    priv why: bool = false
+    priv found: Vec<Finding> = []
+    priv found_at: u64 = 0
     priv menu: bool = false
     priv tab: u64 = 0
     priv choice: u64 = 0
@@ -171,7 +189,45 @@ priv fn inspect(mut s: State,f: Frame) needs { std.sys.Fs } {
     s.probe = move b
 }
 
-priv fn interactive(move frames: Vec<Frame>, cap: u64, args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, Native, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn members(dir: str,mut pids: Vec<u64>) needs { std.sys.Fs } {
+    for line in read("$dir/cgroup.procs").lines() { if num(line) > 0 { pids.push(num(line)) } }
+    for e in std.sys.Fs.list(dir) ?? [] { if e.kind == .Dir { members("$dir/${e.name}",mut pids) } }
+}
+priv fn inspect_unit(mut s: State,frames: Vec<Frame>,w: Watch) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let list = entries(frames,s)
+    if list.is_empty() { return }
+    let id = list[entry_at(list,s)].id.clone()
+    let now = frames[s.pos].time_ns
+    if s.unit.id == id && sub(now,s.unit.at) < 3000000000 { return }
+    let f = frames[units_at(frames,s.pos)]
+    for u in f.units {
+        if u.id != id { continue }
+        let b = UnitProbe { id: id.clone(), at: now, logs: unit_logs(u,w,40) }
+        if !u.path.is_empty() { members("/sys/fs/cgroup${u.path}",mut b.pids) }
+        s.unit = move b
+        return
+    }
+}
+/// Containers can take ten seconds to stop, so a separate process waits for them instead of the dashboard.
+priv fn carry_out(mut s: State,frames: Vec<Frame>,mut w: Watch) needs { std.os.Libc, std.sys.Process } {
+    let verb = std.mem.take(mut s.order)
+    s.ordered = false
+    let f = frames[units_at(frames,s.pos)]
+    for u in f.units {
+        if u.id != s.row { continue }
+        w.stale = true
+        s.unit.at = 0
+        if u.kind != "container" { s.notice = unit_action(u,verb,w); return }
+        let c = std.sys.command(std.sys.Process.self_path() ?? return)
+        for a in [verb.clone(),u.id.clone()] { std.sys.arg(mut c,a) }
+        s.notice = "Could not ${verb} ${u.name}"
+        let child = std.sys.spawn_io(c,std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) ?? return
+        match move child.detach() { .Ok(_) => { s.notice = "${match verb { "stop" => "Stopping", "start" => "Starting", _ => "Restarting" }} ${u.name}" }, .Err(std.sys.IoDetachError { child: held, .. }) => held.abort() }
+        return
+    }
+}
+
+priv fn interactive(move frames: Vec<Frame>, cap: u64, args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, Native, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let s = State { replay: !frames.is_empty(), frozen: !frames.is_empty() }
     let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
     if has(args,"config") {
@@ -203,7 +259,13 @@ priv fn interactive(move frames: Vec<Frame>, cap: u64, args: Args) -> u8 needs {
             retain(mut frames,move f,cap)
             s.pos = frames.len()-1
         }
-        if !s.frozen { inspect(mut s,frames[s.pos]) }
+        if !s.frozen {
+            inspect(mut s,frames[s.pos])
+            if s.view == 1 && s.focus == 0 { inspect_unit(mut s,frames,w) }
+        }
+        if s.ordered { carry_out(mut s,frames,mut w) }
+        let here = frames[s.pos].time_ns
+        if s.found_at != here && (s.frozen || s.why || here > s.found_at+1000000000) { s.found = diagnose(frames,s.pos); s.found_at = here }
         let size = h.size()
         u.fit(size.ws_col,size.ws_row)
         terminal.clear(mut u.grid)
@@ -271,6 +333,17 @@ priv fn choose(mut s: State,f: Frame,at: u64) {
     s.pick = t.pid
     s.pick_start = t.start
 }
+priv fn service_order(mut s: State,frames: Vec<Frame>,stop: bool) {
+    if s.frozen || s.replay { s.notice = "Go back to live first (space)"; return }
+    let list = entries(frames,s)
+    if list.is_empty() { return }
+    let e = list[entry_at(list,s)]
+    if stop && e.off { s.notice = "It is not running"; return }
+    s.row = e.id.clone()
+    s.label = e.name.clone()
+    s.order = if stop { "stop" } else if e.off { "start" } else { "restart" }
+    s.pending = 'x'
+}
 priv fn close_menu(mut s: State) { s.menu = false; s.search = ""; s.choice = 0 }
 priv fn open_tab(mut s: State,tab: u64) {
     s.menu = true
@@ -315,13 +388,32 @@ priv fn key(mut s: State, code: u32, frames: Vec<Frame>) -> bool needs { std.sys
     let input = code
     let f = frames[s.pos]
     let count = frames.len()
+    if s.pending != 0 && !s.order.is_empty() {
+        s.pending = 0
+        if input == terminal.KEY_ENTER || input == 'y' { s.ordered = true } else { s.order = ""; s.notice = "Cancelled" }
+        return true
+    }
     if s.pending != 0 { confirm(mut s,input); return true }
     s.notice = ""
+    if s.why {
+        if input == terminal.KEY_UP || input == terminal.KEY_DOWN { if !s.found.is_empty() { s.choice = cycle(std.num.min(s.choice,s.found.len()-1),s.found.len(),input == terminal.KEY_DOWN) }; return true }
+        if input == terminal.KEY_ENTER && s.choice < s.found.len() {
+            for i in 0..f.tasks.len() {
+                if s.found[s.choice].pid == 0 || f.tasks[i].pid != s.found[s.choice].pid { continue }
+                open_view(mut s,0)
+                s.group = false
+                s.pick = f.tasks[i].pid
+                s.pick_start = f.tasks[i].start
+            }
+        }
+        // Moving through time keeps the panel open, which is how you ask about a spike.
+        if input != terminal.KEY_LEFT && input != terminal.KEY_RIGHT && input != '[' && input != ']' && input != ' ' { s.why = false; s.choice = 0; return input != 'q' }
+    }
     if s.menu { return menu_key(mut s,input,frames) }
     if s.typing {
-        if input == terminal.KEY_ESCAPE { s.typing = false; s.query = ""; return true }
+        if input == terminal.KEY_ESCAPE { s.typing = false; s.query = ""; s.row = ""; return true }
         if input == terminal.KEY_ENTER { s.typing = false; return true }
-        if input != terminal.KEY_UP && input != terminal.KEY_DOWN { edit(mut s.query,input); s.cursor = 0; s.pick = 0; return true }
+        if input != terminal.KEY_UP && input != terminal.KEY_DOWN { edit(mut s.query,input); s.cursor = 0; s.pick = 0; s.row = ""; s.at = 0; return true }
         s.typing = false
     }
     for pair in s.bindings.split(" ") {
@@ -339,6 +431,10 @@ priv fn key(mut s: State, code: u32, frames: Vec<Frame>) -> bool needs { std.sys
     if input == '?' || input == 'h' { open_tab(mut s,2) }
     if input == '/' || input == 'f' { s.typing = true; s.focus = 0; s.detail = false; s.query = "" }
     if input == '+' || input == '=' || input == '-' { change(mut s,0,input != '-') }
+    if input == 'w' { s.why = true; s.choice = 0; s.found = diagnose(frames,s.pos); s.found_at = f.time_ns; return true }
+    if input == 'v' { open_view(mut s,cycle(s.view,VIEWS,true)) }
+    if s.view == 1 && s.focus == 0 && (input == 'x' || input == 'r') { service_order(mut s,frames,input == 'x'); return true }
+    if s.view > 0 && (input == 'x' || input == 'z' || input == 'n') { s.notice = if s.view == 1 { "x stops a service, r restarts it" } else { "Switch to processes first (v)" }; return true }
     if input == 'x' || input == 'z' || input == 'n' { if s.focus == 0 { action(mut s,f,input) } else { s.notice = "Pick a process first" } }
     if input == ' ' && !s.replay { s.frozen = !s.frozen; if !s.frozen { s.pos = count-1 } }
     if input == terminal.KEY_LEFT { s.frozen = true; s.pos = sub(s.pos,1) }
@@ -348,16 +444,16 @@ priv fn key(mut s: State, code: u32, frames: Vec<Frame>) -> bool needs { std.sys
         if at == s.pos { s.notice = "No more spikes that way" } else { s.frozen = true; s.pos = at }
     }
     let page: u64 = 12
-    let here = locate(rows_for(f,s),f,s)
+    let here = if s.view == 0 { locate(rows_for(f,s),f,s) } else { entry_at(entries(frames,s),s) }
     let move_to = NONE
     if input == terminal.KEY_DOWN { move_to = here+1 }
     if input == terminal.KEY_UP { move_to = sub(here,1) }
     if input == terminal.KEY_PAGE_DOWN { move_to = here+page }
     if input == terminal.KEY_PAGE_UP { move_to = sub(here,page) }
     if input == terminal.KEY_END { move_to = f.tasks.len() }
-    if move_to != NONE { s.focus = 0; choose(mut s,f,move_to) }
+    if move_to != NONE { s.focus = 0; if s.view == 0 { choose(mut s,f,move_to) } else { choose_entry(mut s,frames,move_to) } }
     // Home returns to following whatever is on top.
-    if input == terminal.KEY_HOME { s.focus = 0; s.cursor = 0; s.pick = 0 }
+    if input == terminal.KEY_HOME { s.focus = 0; s.cursor = 0; s.pick = 0; s.row = ""; s.at = 0 }
     if input == terminal.KEY_TAB || input == BACKTAB {
         s.detail = false
         for _ in 0..6 {
@@ -375,7 +471,8 @@ priv fn key(mut s: State, code: u32, frames: Vec<Frame>) -> bool needs { std.sys
     if input == 'a' { change(mut s,6,true); s.pick = 0; s.cursor = 0 }
     if input == 's' { change(mut s,5,true); s.pick = 0; s.cursor = 0 }
     if input == 'g' { let k = sub(s.focus,1); s.styles[k] = (s.styles[k]+1)%3 }
-    if input == terminal.KEY_ENTER {
+    if input == terminal.KEY_ENTER && s.view > 0 { if s.focus == 0 { choose_entry(mut s,frames,here); s.detail = !s.detail } }
+    else if input == terminal.KEY_ENTER {
         let rows = rows_for(f,s)
         if !rows.is_empty() && s.focus == 0 {
             let r = rows[here]
@@ -401,7 +498,7 @@ priv fn pointer(mut s: State,kind: u8,x: u64,y: u64,frames: Vec<Frame>,a: Plan,h
         if x < t.x || x >= t.x+t.w || y < t.y || y >= t.y+t.h { continue }
         if up || down {
             if t.kind == 3 { change(mut s,1,down); return true }
-            if t.kind == 1 || t.kind == 6 { return key(mut s,if up { terminal.KEY_UP } else { terminal.KEY_DOWN },frames) }
+            if t.kind == 1 || t.kind == 6 || t.kind == 10 { return key(mut s,if up { terminal.KEY_UP } else { terminal.KEY_DOWN },frames) }
             if t.kind == 0 && (t.arg == '+' || t.arg == '-') { return key(mut s,if up { '+' } else { '-' },frames) }
             return true
         }
@@ -418,6 +515,9 @@ priv fn pointer(mut s: State,kind: u8,x: u64,y: u64,frames: Vec<Frame>,a: Plan,h
             if s.tab == 1 && t.arg < list.len() { s.theme = list[t.arg].id }
             if s.tab == 2 && again { return key(mut s,terminal.KEY_ENTER,frames) }
         }
+        if t.kind == 9 { open_view(mut s,t.arg) }
+        if t.kind == 10 { s.typing = false; s.focus = 0; choose_entry(mut s,frames,t.arg) }
+        if t.kind == 11 { s.choice = t.arg; return key(mut s,terminal.KEY_ENTER,frames) }
         if t.kind == 5 { open_tab(mut s,t.arg) }
         if t.kind == 6 { s.sort = t.arg; s.pick = 0; s.cursor = 0 }
         return true

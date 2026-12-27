@@ -93,6 +93,9 @@ priv fn sample(n: u64) -> Vec<Frame> {
             disks: [Counter { name: "sda", a: 1, b: 1, first: 5000 },Counter { name: "dm-0", a: 1, b: 1, first: 5000 }],
             networks: [Counter { name: "eth0", a: 9, b: 9, first: 10, second: 20 }],
             gpus: [Gpu { name: "Test GPU", busy10: 30, used: 1, total: 2 }],
+            unit_ns: (i+1)*250000000, link_ns: (i+1)*250000000,
+            units: [Unit { id: "container:ab", name: "db", kind: "container", image: "postgres:18", path: "/x", cpu10: busy, memory: 70, pids: 3, read: 5 },Unit { id: "system:ssh.service", name: "ssh", kind: "service", path: "/y" },Unit { id: "container:cd", name: "old", kind: "container", state: "Exited (0) 2 days ago" }],
+            links: [Link { pid: 30, local: "10.0.0.2:5000", remote: "1.1.1.1:443", down: 900, up: 20, rtt_us: 9000 },Link { pid: 31, local: "0.0.0.0:22", remote: "", listening: true }],
             tasks: [
                 Task { pid: 30, start: 1, name: "build", ticks: 1, rss: 90, cpu10: busy, load10: busy, threads: 2 },
                 Task { pid: 31, start: 1, name: "shell", ticks: 1, rss: 500, threads: 1 },
@@ -127,6 +130,9 @@ test "every view draws at every size" {
                     s.layout = tab
                     s.frozen = tab == 1
                     s.group = tab == 2
+                    s.view = tab
+                    s.why = focus == 4 && tab == 1
+                    s.found = [Finding { level: 3, area: "cpu", title: "The processor is full", detail: "A long explanation that has to wrap onto more than one line in a narrow window, and does.", advice: "Wait.", pid: 30 }]
                     let hits: Vec<Hit> = []
                     let u = screen(w,h,frames,s,mut hits)
                     assert line(u.grid,0).contains("systole")
@@ -330,4 +336,49 @@ test "comparisons read as words and ignore noise" {
     assert versus(300,100,"faster","slower") == "3.0× last time"
     assert versus(101,100,"faster","slower") == "same as last time"
     assert versus(5,0,"faster","slower").is_empty()
+}
+
+test "services and network tables list, filter and keep their selection" {
+    let frames = sample(5)
+    let s = State { pos: 4, view: 1 }
+    assert entries(frames,s).len() == 3
+    choose_entry(mut s,frames,2)
+    assert s.row == "container:cd"
+    s.query = "exited"
+    assert entries(frames,s).len() == 1
+    s.query = ""
+    s.sort = 3
+    assert entry_at(entries(frames,s),s) == 1
+    let hits: Vec<Hit> = []
+    let u = screen(150,44,frames,s,mut hits)
+    let text = ""
+    for y in 0..44 { text.push(line(u.grid,y)) }
+    assert text.contains("start") && !text.contains("restart")
+    open_view(mut s,2)
+    let apps = entries(frames,s)
+    assert apps[0].name == "build" && apps[0].a == 900
+    assert apps[1].memory == 1
+}
+test "a rewound view finds the service reading it shares" {
+    let frames = sample(9)
+    for i in 5..9 { frames[i].units = [] }
+    assert units_at(frames,8) == 4
+    assert units_at(frames,3) == 3
+}
+test "stopping a service needs a yes and a live view" {
+    let frames = sample(5)
+    let s = State { pos: 4, view: 1 }
+    service_order(mut s,frames,true)
+    assert s.pending != 0 && s.order == "stop" && !s.ordered
+    s.pending = 0
+    s.order = ""
+    s.frozen = true
+    service_order(mut s,frames,true)
+    assert s.pending == 0 && s.order.is_empty()
+}
+
+test "log lines lose what they repeat and keep the time" {
+    assert brief("2026-12-27T05:07:09-07:00 kyle-pc dockerd[1661]: hello there") == "05:07:09 hello there"
+    assert brief("2026-12-27 11:18:00.677 UTC [30] LOG: checkpoint") == "11:18:00 [30] LOG: checkpoint"
+    assert brief("plain text stays as it is") == "plain text stays as it is"
 }

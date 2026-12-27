@@ -6,7 +6,8 @@ priv struct Hit {
     priv y: u64
     priv w: u64
     priv h: u64
-    // 0 key, 1 process row, 2 vital, 3 timeline, 4 menu row, 5 menu tab, 6 sort column, 7 nothing, 8 menu value back
+    // 0 key, 1 process row, 2 vital, 3 timeline, 4 menu row, 5 menu tab, 6 sort column, 7 nothing, 8 menu value back,
+    // 9 table view, 10 service or app row, 11 finding
     priv kind: u64
     priv arg: u64
 }
@@ -23,6 +24,7 @@ priv struct Plan {
     priv lane_h: u64 = 0
     priv top: u64 = 1
     priv table: u64 = 1
+    priv strip: bool = false
     priv left: u64 = 0
     priv x: u64 = 0
     priv w: u64 = 0
@@ -42,6 +44,8 @@ priv fn arrange(s: State,f: Frame,w: u64,h: u64) -> Plan {
     let lower = if s.layout == 2 { h } else if s.layout == 1 { std.num.max(10,h*28/100) } else { std.num.max(12,h*46/100) }
     if n > 0 { a.lane_h = std.num.clamp(sub(h,a.top+1+lower)/n,1,7) }
     a.table = a.top+n*a.lane_h+(if n > 0 { 1 } else { 0 })
+    a.strip = h >= 20 && w >= 60
+    if a.strip { a.table += 1 }
     a.left = if w >= 100 { 26 } else if a.lane_h > 1 && w >= 72 { 22 } else { 8 }
     let nums: u64 = if a.lane_h >= 3 && w >= 90 { 20 } else { 9 }
     a.x = a.left
@@ -395,7 +399,7 @@ priv fn draw(mut g: terminal.Grid,frames: Vec<Frame>,s: State,mut hits: Vec<Hit>
     let base = theme_ink(s,s.theme)
     let w = g.cols
     let h = g.rows
-    let dimmed = s.menu && s.tab != 1 || s.pending != 0
+    let dimmed = s.menu && s.tab != 1 || s.pending != 0 || s.why
     let p = if dimmed { faded(base) } else { theme_ink(s,s.theme) }
     fill(mut g,0,0,w,h,if s.clear { terminal.Color.Default } else { rgb(p.bg) })
     if w < 48 || h < 12 { put(mut g,0,0,w,"systole needs 48 × 12",p.cpu); return }
@@ -403,13 +407,15 @@ priv fn draw(mut g: terminal.Grid,frames: Vec<Frame>,s: State,mut hits: Vec<Hit>
     let a = arrange(s,f,w,h)
     header(mut g,frames,s,p,mut hits)
     lanes(mut g,frames,s,a,p,mut hits)
+    if a.strip { strip(mut g,s,a.table-1,p,mut hits) }
     let full = a.side == 0 && (s.focus > 0 || s.detail)
     if full { details(mut g,frames,s,0,a.table,w,h-a.table,p,mut hits) }
     else {
-        table(mut g,frames,s,a.table,w-a.side,p,mut hits)
+        if s.view == 0 { table(mut g,frames,s,a.table,w-a.side,p,mut hits) } else { entry_table(mut g,frames,s,a.table,w-a.side,p,mut hits) }
         if a.side > 0 { details(mut g,frames,s,w-a.side,a.table,a.side,h-a.table,p,mut hits) }
     }
     if s.pending != 0 { prompt(mut g,s,base,mut hits) }
+    else if s.why { why_panel(mut g,frames,s,base,mut hits) }
     else if s.menu { menu(mut g,frames,s,base,mut hits) }
     else if !s.notice.is_empty() {
         let n = std.num.min(w-4,cells(s.notice)+4)

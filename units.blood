@@ -120,10 +120,11 @@ priv fn docker(path: str,verb: str,target: str,ms: u64) -> Option<std.bytes.Byte
     .None
 }
 /// Names, images and states for every container, stopped ones included.
-priv fn containers(mut w: Watch) needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+priv fn containers(mut w: Watch) -> bool needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
     if w.engine.is_empty() { w.engine = docker_path() }
-    let body = docker(w.engine,"GET","/containers/json?all=1",400) ?? return
-    w.containers = std.json.decode_bytes<Vec<DockerEntry>>(body.view_of()) ?? return
+    let body = docker(w.engine,"GET","/containers/json?all=1",400) ?? return false
+    w.containers = std.json.decode_bytes<Vec<DockerEntry>>(body.view_of()) ?? return false
+    true
 }
 
 priv fn measure_unit(mut u: Unit,physical: Vec<str>) needs { std.sys.Fs } {
@@ -150,7 +151,13 @@ priv fn units_of(mut f: Frame,prev: Frame,mut w: Watch) needs { std.sys.Fs, std.
     if w.walked == 0 || w.stale || sub(f.time_ns,w.walked) >= 6000000000 {
         w.groups.clear()
         walk("",0,mut w.groups)
-        containers(mut w)
+        // Listing containers costs the engine about 100 ms of processor time, so only ask when the running set changes.
+        let running = ""
+        for g in w.groups { if g.kind == "container" { running.push(g.id) } }
+        if w.asked == 0 || w.stale || running != w.running || sub(f.time_ns,w.asked) >= 60000000000 {
+            // An engine that was too busy to answer gets another try at the next walk.
+            if containers(mut w) || w.engine.is_empty() { w.asked = f.time_ns; w.running = move running }
+        }
         w.physical.clear()
         for line in read("/proc/diskstats").lines() {
             let v = words(line)

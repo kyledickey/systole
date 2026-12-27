@@ -94,9 +94,9 @@ priv fn command_line(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.
         return 0
     }
 
+    if a.verb == "record" { return record(a)? }
     let w = watch()
-    w.eager = a.verb != "record"
-    if a.verb == "record" { return record(a,mut w)? }
+    w.eager = true
     let s = State {}
     if std.os.target_os() == 0u8 { introduce(mut s) }
     if a.verb == "end" || a.verb == "pause" || a.verb == "resume" || a.verb == "renice" {
@@ -165,13 +165,15 @@ priv fn command_line(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.
     0
 }
 
-priv fn record(a: Args,mut w: Watch) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.os.Libc, Native } fails { std.sys.IoError } {
+priv fn record(a: Args) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.os.Libc, Native } fails { std.sys.IoError } {
     let ms = flag_num(a,"interval",250)
     let count = flag_num(a,"count",NONE)
     let to = if a.words.is_empty() || a.words[0] == "-" { "" } else { a.words[0].clone() }
     if !to.is_empty() { if std.sys.Fs.exists(to) ?? false { return complain("$to already exists. Choose another name") } }
+    // First of all, because the NVIDIA library starts threads that would otherwise take the signal and die.
     let guard = std.sys.Signals.open([.Int,.Term])?
     defer { let _ = try std.sys.Signals.close(move guard) }
+    let w = watch()
     if to.is_empty() {
         let _ = samples(ms,count,mut w,guard) { line => std.sys.Stdio.write_out(line)? }?
         return 0

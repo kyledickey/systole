@@ -40,6 +40,7 @@ priv fn action(mut s: State, f: Frame, want: u32) {
     if t.pid == f.monitor_pid { s.notice = "That is systole. Press q to quit"; return }
     let code = if want == 'z' { if t.state == "T" { 'r' } else { 's' } } else { want }
     if std.os.target_os() == 2u8 && (code == 's' || code == 'r') { s.notice = "Windows has no pause for processes"; return }
+    s.order = ""
     s.target = t.pid
     s.birth = t.start
     s.pending = code

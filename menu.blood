@@ -67,6 +67,8 @@ priv fn commands() -> Vec<Item> {
     add(mut out,' ',"space","Pause, or go back to live")
     add(mut out,terminal.KEY_LEFT,"← →","Step back and forward in time")
     add(mut out,'[',"[  ]","Jump to the previous or next spike")
+    add(mut out,'w',"w","Why is it slow? Works on the past too")
+    add(mut out,'v',"v","Switch between processes, services and network")
     add(mut out,'/',"/","Filter by name, command, user or pid")
     add(mut out,terminal.KEY_TAB,"tab","Look at the next vital in detail")
     add(mut out,'1',"1 – 5","CPU, memory, GPU, disk, network")
@@ -78,7 +80,8 @@ priv fn commands() -> Vec<Item> {
     add(mut out,'l',"l","Change layout")
     add(mut out,'t',"t","Next theme")
     add(mut out,'+',"+  −","Sample faster or slower")
-    add(mut out,'x',"x","End the selected process")
+    add(mut out,'x',"x","End the selected process, or stop the service")
+    add(mut out,'r',"r","Start or restart the selected service")
     add(mut out,'z',"z","Pause or resume the selected process")
     add(mut out,'n',"n","Lower the selected process's priority")
     add(mut out,'q',"q","Quit")
@@ -175,11 +178,12 @@ priv fn prompt(mut g: terminal.Grid,s: State,p: Ink,mut hits: Vec<Hit>) {
     hits.push(Hit { x, y, w, h: 7, kind: 7, arg: 0 })
     fill(mut g,x,y,w,7,rgb(p.raise))
     for r in 0..7 { put(mut g,x,y+r,1,"▌",p.cpu) }
-    let verb = if s.pending == 'x' { "End" } else if s.pending == 's' { "Pause" } else if s.pending == 'r' { "Resume" } else { "Lower the priority of" }
+    let service = !s.order.is_empty()
+    let verb = if service { match s.order { "stop" => "Stop", "start" => "Start", _ => "Restart" } } else if s.pending == 'x' { "End" } else if s.pending == 's' { "Pause" } else if s.pending == 'r' { "Resume" } else { "Lower the priority of" }
     bold(mut g,x+3,y+1,w-5,"$verb ${s.label}?",p.fg)
-    put(mut g,x+3,y+2,w-5,if s.pending == 'x' { "pid ${s.target}. Force skips its cleanup." } else { "pid ${s.target}" },p.dim)
+    put(mut g,x+3,y+2,w-5,if service { "Everything it runs is affected." } else if s.pending == 'x' { "pid ${s.target}. Force skips its cleanup." } else { "pid ${s.target}" },p.dim)
     let at = chip(mut g,x+3,y+5,"enter",std.text.ascii_lower_str(if s.pending == 'n' { "lower" } else { verb }),p,mut hits,terminal.KEY_ENTER)
-    if s.pending == 'x' && std.os.target_os() != 2u8 { at = chip(mut g,at,y+5,"k","force",p,mut hits,'k') }
+    if !service && s.pending == 'x' && std.os.target_os() != 2u8 { at = chip(mut g,at,y+5,"k","force",p,mut hits,'k') }
     let _ = chip(mut g,at,y+5,"esc","cancel",p,mut hits,terminal.KEY_ESCAPE)
 }
 

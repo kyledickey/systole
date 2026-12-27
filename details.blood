@@ -26,7 +26,10 @@ priv fn details(mut g: terminal.Grid,frames: Vec<Frame>,s: State,x: u64,y: u64,w
     let ix = x+2
     let iw = w-4
     let end = y+h
-    if s.focus == 0 { process(mut g,frames,s,ix,y+(if h > 14 { 1 } else { 0 }),iw,end,q,mut hits) }
+    let inner = y+(if h > 14 { 1 } else { 0 })
+    if s.focus == 0 && s.view == 1 { pane_unit(mut g,frames,s,ix,inner,iw,end,q,mut hits) }
+    else if s.focus == 0 && s.view == 2 { pane_app(mut g,frames,s,ix,inner,iw,end,q) }
+    else if s.focus == 0 { process(mut g,frames,s,ix,y+(if h > 14 { 1 } else { 0 }),iw,end,q,mut hits) }
     else {
         let top = y+(if h > 14 { 1 } else { 0 })
         if s.focus == 1 { pane_cpu(mut g,f,s,ix,top,iw,end,q) }
@@ -143,6 +146,8 @@ priv fn process(mut g: terminal.Grid,frames: Vec<Frame>,s: State,x: u64,top: u64
         if y < stop && b.io { pair(mut g,x,y,half-1,"reads","${units(b.read_rate)}/s",p); pair(mut g,x+half,y,half-1,"writes","${units(b.write_rate)}/s",p); y += 1 }
         if y < stop && b.files > 0 { pair(mut g,x,y,half-1,"files","${b.files} open",p); pair(mut g,x+half,y,half-1,"swapped",units(b.swap),p); y += 1 }
         for c in f.gpus { for d in c.clients { if d.pid == t.pid && y < stop { pair(mut g,x,y,w,"vram","${units(d.bytes)} on ${c.name}",p); y += 1 } } }
+        if y < stop && t.down+t.up > 0 { pair(mut g,x,y,half-1,"down","${units(t.down)}/s",p); pair(mut g,x+half,y,half-1,"up","${units(t.up)}/s",p); y += 1 }
+        if y < stop && !b.unit.is_empty() { pair(mut g,x,y,w,"service",terminal.sanitize(b.unit),p); y += 1 }
         if y < stop && !b.folder.is_empty() { pair(mut g,x,y,w,"folder",b.folder,p); y += 1 }
     }
     let family = lineage(f,s,t)

@@ -205,5 +205,7 @@ priv fn thin(mut f: Frame) {
     while n < f.tasks.len() && f.tasks[n].load10 > 0 { n += 1 }
     // A fresh copy, because truncating would keep the room for every process in every retained frame.
     f.tasks = f.tasks.slice(0, std.num.min(f.tasks.len(), n + 40))
-    f.links = []
+    // These are read every second or two and copied forward in between. One copy of each is enough.
+    if f.link_ns != f.time_ns { f.links = [] }
+    if f.unit_ns != f.time_ns { f.units = [] }
 }
