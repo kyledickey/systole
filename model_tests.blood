@@ -245,3 +245,43 @@ test "every built-in theme stays readable" {
         for k in 0..5 { assert contrast(hue(p,k),p.bg) > 3.0 }
     }
 }
+test "diagnosis names a process that has burned a core for days, and not a fresh build" {
+    let frames: Vec<Frame> = []
+    for i in 0..10 {
+        let f = Frame { time_ns: (i+1)*250000000, elapsed_ns: 250000000, uptime: 900000, cores: 8, total: 1000, available: 600, vitals: [200,400,0,0,0], tasks: [
+            Task { pid: 5, start: 100, name: "portal", ticks: 80000000, rss: 1, cpu10: 1450 },
+            Task { pid: 6, start: 89990000, name: "cc", ticks: 900, rss: 1, cpu10: 1500 },
+        ] }
+        frames.push(move f)
+    }
+    let found = diagnose(frames,9)
+    assert found.len() == 1
+    assert found[0].pid == 5
+    assert found[0].title == "portal looks stuck"
+}
+test "diagnosis is silent on a healthy machine and loud when memory and disk run out" {
+    let frames = sample(20)
+    assert diagnose(frames,19).is_empty()
+    frames[19].available = 100
+    frames[19].mounts = [Mount { path: "/", device: "x", kind: "ext4", used: 99, total: 100 }]
+    let found = diagnose(frames,19)
+    assert found.len() == 2
+    assert found[0].level == 3
+}
+priv fn called(path: str) -> str {
+    let u = describe(path) ?? return ""
+    u.name.clone()
+}
+test "control group names become names people know" {
+    assert called("/system.slice/docker.service") == "docker"
+    assert called("/user.slice/user@1000.service/app.slice/app-Hyprland-dev.zed.Zed-9d52ad7b.scope") == "Zed"
+    assert called("/user.slice/user@1000.service/app.slice/app-1password-3060.scope") == "1password"
+    assert called("/user.slice/user@1000.service/a/app-dbus\\x2d:1.2\\x2dorg.kde.kwalletd6@0.service") == "kwalletd6"
+    assert describe("/user.slice/user-1000.slice/user@1000.service").is_none()
+    let .Some(c) = describe("/system.slice/docker-9c3cdd8123e835fe0aecf7f7.scope") else { assert false; return }
+    assert c.id == "container:9c3cdd8123e835fe0aecf7f7"
+}
+test "stalled time parses to tenths" {
+    assert stalled("some avg10=86.73 avg60=87.28 avg300=89.06 total=1") == 867
+    assert stalled("full avg10=0.00 avg60=0.00 avg300=0.00 total=0") == 0
+}
