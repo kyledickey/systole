@@ -93,6 +93,11 @@ priv fn docker_path() -> str needs { std.sys.Fs, std.sys.Env } {
 /// One request to the container engine, given up on after `ms` so a stuck engine cannot freeze the monitor.
 priv fn docker(path: str,verb: str,target: str,ms: u64) -> Option<std.bytes.Bytes> needs { std.os.Libc } {
     if path.is_empty() { return .None }
+    // Windows has no poll, and no containers to show yet.
+    if std.os.target_os() != 2u8 { return ask_engine(path,verb,target,ms) }
+    .None
+}
+priv fn ask_engine(path: str,verb: str,target: str,ms: u64) -> Option<std.bytes.Bytes> needs { std.os.Libc } {
     let fd = std.os.unix_connect_nonblocking(path) ?? return .None
     defer { std.os.close_quiet(move fd) }
     if (try std.os.send_all(fd,std.bytes.of_str("$verb $target HTTP/1.0\r\nHost: docker\r\nContent-Length: 0\r\n\r\n").view_of())).is_err() { return .None }
