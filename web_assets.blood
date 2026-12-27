@@ -1,0 +1,7 @@
+namespace systole
+priv const WEB_HTML: str = ""
+priv const WEB_PAIR: str = ""
+priv const WEB_JS: str = ""
+priv const WEB_CSS: str = ""
+priv const WEB_WASM: str = ""
+priv const WEB_ICON: str = ""

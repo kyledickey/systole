@@ -1,0 +1,95 @@
+namespace systole
+
+// What the server tells the page. Both sides are compiled from these definitions.
+
+/// Sent once when the page connects.
+@derive(std.Json)
+pub struct Hello {
+    pub host: str = ""
+    pub os: str = ""
+    pub chip: str = ""
+    pub control: bool = false
+    pub owner: bool = false
+    pub ms: u64 = 250
+    pub theme: u64 = 0
+}
+/// Sent with every sample.
+@derive(std.Json)
+pub struct Beat {
+    pub t: u64 = 0
+    /// The oldest moment still in history.
+    pub first: u64 = 0
+    pub level: u64 = 0
+    pub frame: Frame = Frame {}
+}
+/// Every process of one app together.
+@derive(std.Json)
+pub struct Cell {
+    pub name: str
+    pub cpu10: u64 = 0
+    pub memory: u64 = 0
+    pub down: u64 = 0
+    pub up: u64 = 0
+    pub gpu: u64 = 0
+    pub n: u64 = 0
+}
+/// One row of any table. `id` starts with what it is: pid, app or unit.
+@derive(std.Json)
+pub struct Line {
+    pub id: str
+    pub name: str
+    pub note: str = ""
+    pub user: str = ""
+    pub state: str = ""
+    pub cpu10: u64 = 0
+    pub memory: u64 = 0
+    pub a: u64 = 0
+    pub b: u64 = 0
+    pub n: u64 = 0
+    pub off: bool = false
+}
+@derive(std.Json)
+pub struct Fact {
+    pub label: str
+    pub value: str
+}
+/// Whatever the page has opened in its side panel.
+@derive(std.Json)
+pub struct Open {
+    pub id: str = ""
+    pub title: str = ""
+    pub note: str = ""
+    pub gone: bool = false
+    pub facts: Vec<Fact> = []
+    /// Processor use of the last two minutes, in tenths of a percent of one core.
+    pub trace: Vec<u64> = []
+    pub buttons: Vec<str> = []
+    pub members: Vec<Line> = []
+    pub links: Vec<Link> = []
+    pub logs: Vec<str> = []
+}
+/// The whole machine at one moment, live or past.
+@derive(std.Json)
+pub struct Scene {
+    pub t: u64 = 0
+    /// False when only vitals and apps were kept.
+    pub exact: bool = true
+    pub frame: Frame = Frame {}
+    pub cells: Vec<Cell> = []
+    pub lines: Vec<Line> = []
+    pub total: u64 = 0
+    pub findings: Vec<Finding> = []
+    pub condition: str = ""
+    pub open: Open = Open {}
+}
+/// A change the page asks for.
+@derive(std.Json)
+pub struct Order {
+    pub what: str
+    pub id: str
+}
+@derive(std.Json)
+pub struct Answer {
+    pub ok: bool
+    pub said: str
+}

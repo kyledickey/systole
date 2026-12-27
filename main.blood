@@ -22,7 +22,7 @@ pub fn main() -> u8 {
 }
 priv fn complain(text: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("systole: $text"); 2 }
 
-priv fn command_line(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, Native } fails { std.sys.IoError } {
+priv fn command_line(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, Native } fails { std.sys.IoError } {
     let pen = Pen {}
     let err = Pen {}
     let plain = std.sys.Env.var("NO_COLOR") ?? ""
@@ -95,6 +95,7 @@ priv fn command_line(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.
     }
 
     if a.verb == "record" { return record(a)? }
+    if a.verb == "serve" { return serve(a,err,json) }
     let w = watch()
     w.eager = true
     let s = State {}

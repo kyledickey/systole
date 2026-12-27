@@ -34,6 +34,8 @@ priv fn verbs() -> Vec<Verb> {
         Verb { name: "disks", args: "", group: "Look", about: "Space and activity for every disk", examples: ["systole disks"] },
         Verb { name: "gpu", args: "", group: "Look", about: "GPU load, memory, power and the apps using it", examples: ["systole gpu"] },
 
+        Verb { name: "serve", args: "", group: "Look", about: "Open a live web page with a body map and hours of history", flags: "share control port hours interval no-open", more: "Only this computer can connect unless you add --share. Other devices then need the pairing\ncode it prints, and can only look unless you also add --control.\nHistory lives in memory and is gone when it stops.", examples: ["systole serve","systole serve --share lan","systole serve --share tailscale --control"] },
+
         Verb { name: "end", args: "PID", group: "Act", about: "Ask a process to exit", flags: "force", json: false, examples: ["systole end 1234","systole end 1234 --force"] },
         Verb { name: "pause", args: "PID", group: "Act", about: "Freeze a process where it is", json: false, examples: ["systole pause 1234"] },
         Verb { name: "resume", args: "PID", group: "Act", about: "Continue a paused process", json: false, examples: ["systole resume 1234"] },
@@ -65,6 +67,11 @@ priv fn flag_list() -> Vec<Flag> {
         Flag { name: "interval", value: "MS", about: "Milliseconds between samples, 20 to 60000. 250 by default, 100 for run" },
         Flag { name: "history", value: "N", about: "Samples kept for rewinding, 2 to 2400. 480 by default" },
         Flag { name: "config", value: "FILE", about: "Use these settings and leave your saved ones alone" },
+        Flag { name: "share", value: "WHERE", about: "Let other devices connect: lan or tailscale" },
+        Flag { name: "control", value: "", about: "Let paired devices end processes and stop services" },
+        Flag { name: "port", value: "N", about: "Port to listen on. 12080 by default" },
+        Flag { name: "hours", value: "N", about: "Hours of history to keep, up to 72. 6 by default" },
+        Flag { name: "no-open", value: "", about: "Do not open the browser" },
         Flag { name: "no-mouse", value: "", about: "Leave the mouse to the terminal" },
         Flag { name: "help", value: "", about: "Show help" },
         Flag { name: "version", value: "", about: "Show the version" },
@@ -147,9 +154,10 @@ priv fn parse_args(args: Vec<str>) -> Result<Args,str> {
             }
             if f.value == "N" || f.value == "MS" {
                 let n = std.num.parse_u64(value) ?? NONE
-                let ok = n != NONE && n > 0 && !(name == "interval" && (n < 20 || n > 60000)) && !(name == "history" && (n < 2 || n > 2400)) && !(name == "seconds" && n > 3600)
+                let ok = n != NONE && n > 0 && !(name == "interval" && (n < 20 || n > 60000)) && !(name == "history" && (n < 2 || n > 2400)) && !(name == "seconds" && n > 3600) && !(name == "port" && n > 65535) && !(name == "hours" && n > 72)
                 if !ok { return .Err("--$name cannot be $value. ${f.about}") }
             }
+            if name == "share" && value != "lan" && value != "tailscale" { return .Err("--share cannot be $value. Use lan or tailscale") }
             if name == "sort" { let keys: Vec<str> = ["cpu","memory","network","disk","name"]; if !keys.contains(value) { return .Err("--sort cannot be $value. Use ${f.about}") } }
         }
         out.flags.insert(move name,move value)
