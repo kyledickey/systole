@@ -1,0 +1,168 @@
+namespace systole
+
+priv fn dec(v: u64) -> str { "${v/10}.${v%10}" }
+priv fn units(n: u64) -> str {
+    let unit = ["B","K","M","G","T","P","E"]
+    let d: u64 = 1
+    let i: u64 = 0
+    while n/d >= 1000 && i < 6 { d *= 1024; i += 1 }
+    if i == 0 { return "${n}B" }
+    let v = rate(n,d,10)
+    if v >= 1000 { "${v/10}${unit[i]}" } else { "${dec(v)}${unit[i]}" }
+}
+priv fn cells(t: str) -> u64 {
+    let n: u64 = 0
+    for c in t.chars() { if c != 0 { n += 1 } }
+    n
+}
+priv fn pad(t: str,w: u64) -> str { "${std.text.repeat(" ",sub(w,cells(t)))}$t" }
+priv fn age(secs: u64) -> str {
+    if secs >= 86400 { return "${secs/86400}d ${secs%86400/3600}h" }
+    if secs >= 3600 { return "${secs/3600}h ${secs%3600/60}m" }
+    if secs >= 60 { return "${secs/60}m ${secs%60}s" }
+    "${secs}s"
+}
+
+/// Writes over whatever background is already there, so panels only have to be filled once.
+priv fn stamp(mut g: terminal.Grid,x: u64,y: u64,w: u64,text: str,fg: u64,attr: terminal.Attr) {
+    if x >= g.cols || y >= g.rows || w == 0 { return }
+    let under = terminal.cell_style(g,x,y).bg
+    let _ = terminal.put_str_clipped(mut g,x,y,std.num.min(w,g.cols-x),text,terminal.style_full(rgb(fg),under,attr))
+}
+priv fn put(mut g: terminal.Grid,x: u64,y: u64,w: u64,text: str,fg: u64) { stamp(mut g,x,y,w,text,fg,terminal.ATTR_NONE) }
+priv fn bold(mut g: terminal.Grid,x: u64,y: u64,w: u64,text: str,fg: u64) { stamp(mut g,x,y,w,text,fg,terminal.ATTR_BOLD) }
+/// Right aligned, ending just before column `x`.
+priv fn right(mut g: terminal.Grid,x: u64,y: u64,text: str,fg: u64) {
+    let n = cells(text)
+    if n <= x { put(mut g,x-n,y,n,text,fg) }
+}
+priv fn fill(mut g: terminal.Grid,x: u64,y: u64,w: u64,h: u64,bg: terminal.Color) {
+    terminal.clear_rect(mut g,terminal.rect(x,y,w,h),terminal.style_fg_bg(bg,bg))
+}
+/// A chip such as ` x  end ` that reads as something to press.
+priv fn chip(mut g: terminal.Grid,x: u64,y: u64,key: str,label: str,p: Ink,mut hits: Vec<Hit>,code: u32) -> u64 {
+    let w = cells(key)+cells(label)+3
+    fill(mut g,x,y,w,1,rgb(p.line))
+    bold(mut g,x+1,y,w,key,p.cpu)
+    put(mut g,x+2+cells(key),y,w,label,p.fg)
+    hits.push(Hit { x, y, w, h: 1, kind: 0, arg: code.to_u64() })
+    x+w+1
+}
+
+/// Horizontal bar in half-cell steps over a faint track. Thin, so stacked bars stay separate.
+priv fn bar(mut g: terminal.Grid,x: u64,y: u64,w: u64,v: u64,top: u64,color: u64,p: Ink) {
+    let n = std.num.min(w*2,rate(v,top,w*2))
+    if v > 0 && n == 0 { n = 1 }
+    put(mut g,x,y,w,std.text.repeat("─",w),p.line)
+    for i in 0..n/2 { put(mut g,x+i,y,1,"━",mix(mix(p.bg,color,55),color,rate(i+1,n/2,100))) }
+    if n%2 > 0 { put(mut g,x+n/2,y,1,"╸",color) }
+}
+
+/// One value per column, oldest first. `NONE` leaves a flatline.
+/// Styles: 0 solid, 1 dots, 2 line. Every column glows towards its own crest.
+priv const NONE: u64 = 18446744073709551615
+priv fn wave(mut g: terminal.Grid,x: u64,y: u64,w: u64,h: u64,vals: Vec<u64>,top: u64,color: u64,style: u64,p: Ink) {
+    let blocks = ["","▁","▂","▃","▄","▅","▆","▇","█"]
+    let left = [64u32,4,2,1]
+    let side = [128u32,32,16,8]
+    let last: u64 = 0
+    for i in 0..std.num.min(w,vals.len()) {
+        let v = vals[i]
+        if v == NONE { put(mut g,x+i,y+h-1,1,"▁",p.line); continue }
+        if style == 0 {
+            let lvl = std.num.min(h*8,rate(v,top,h*8))
+            if lvl == 0 { put(mut g,x+i,y+h-1,1,"▁",mix(p.bg,color,if v > 0 { 60 } else { 30 })); continue }
+            for r in 0..h {
+                let n = std.num.min(sub(lvl,r*8),8)
+                if n == 0 { break }
+                put(mut g,x+i,y+h-1-r,1,blocks[n],mix(p.bg,color,30+70*(r*8+n)/lvl))
+            }
+            continue
+        }
+        let now = std.num.min(h*4-1,rate(v,top,h*4))
+        if i == 0 || vals[i-1] == NONE { last = now }
+        let mid = (last+now+1)/2
+        for r in 0..h {
+            let mask: u32 = 0
+            for dot in 0..4 {
+                let at = r*4+dot
+                if style == 1 {
+                    if at <= mid { mask += left[dot] }
+                    if at <= now { mask += side[dot] }
+                } else {
+                    if at >= std.num.min(last,mid) && at <= std.num.max(last,mid) { mask += left[dot] }
+                    if at >= std.num.min(mid,now) && at <= std.num.max(mid,now) { mask += side[dot] }
+                }
+            }
+            if mask == 0 { continue }
+            put(mut g,x+i,y+h-1-r,1,std.text.from_scalar(10240+mask),mix(p.bg,color,if style == 2 { 100 } else { 45+55*(r+1)/h }))
+        }
+        last = now
+    }
+}
+
+/// Three-row numerals. Returns the width used.
+priv fn numeral_width(t: str) -> u64 {
+    let n: u64 = 0
+    for c in t.chars() { n += if c == '.' { 2 } else { 4 } }
+    sub(n,1)
+}
+priv fn numerals(mut g: terminal.Grid,x: u64,y: u64,text: str,color: u64,p: Ink) {
+    let shapes = ["111101101101111","010110010010111","111001111100111","111001111001111","101101111001001","111100111001111","111100111101111","111001001001001","111101111101111","111101111001111"]
+    let at = x
+    for c in text.chars() {
+        if c == '.' { put(mut g,at,y+2,1,"▀",color); at += 2; continue }
+        if c < '0' || c > '9' { continue }
+        let shape = shapes[(c-'0').to_u64()]
+        for r in 0..3 {
+            for i in 0..3 {
+                let up = shape.byte(r*6+i) == '1'
+                let down = r < 2 && shape.byte(r*6+3+i) == '1'
+                let glyph = if up && down { "█" } else if up { "▀" } else if down { "▄" } else { continue }
+                put(mut g,at+i,y+r,1,glyph,mix(color,p.fg,sub(24,r*12)))
+            }
+        }
+        at += 4
+    }
+}
+
+/// A resting heartbeat, one value (0 to 8) per column. `beat` scrolls it.
+priv fn heartbeat(w: u64,beat: u64,gap: u64) -> Vec<u64> {
+    let shape: Vec<u64> = [2,2,3,2,2,1,8,0,2,2,3,3,2]
+    let out: Vec<u64> = []
+    for i in 0..w {
+        let k = (i+beat)%(shape.len()+gap)
+        out.push(if k < shape.len() { shape[k] } else { 2 })
+    }
+    out
+}
+
+priv const LOGO_W: u64 = 62
+/// SYSTOLE in half-block pixels. The O is a drop.
+priv fn logo(mut g: terminal.Grid,x: u64,y: u64,p: Ink) {
+    let art = [
+        ".######.##...##..######.########....##....##......#######",
+        "#######.##...##.#######.########....##....##......#######",
+        "##......##...##.##.........##......####...##......##.....",
+        "##......##...##.##.........##......####...##......##.....",
+        "######...##.##..######.....##.....######..##......#####..",
+        ".######...###....######....##....########.##......#####..",
+        ".....##...###.........##...##....########.##......##.....",
+        ".....##...###.........##...##....########.##......##.....",
+        "#######...###...#######....##.....######..#######.#######",
+        "######....###...######.....##......####...#######.#######",
+    ]
+    for r in 0..5 {
+        for i in 0..art[0].len() {
+            let up = i < art[r*2].len() && art[r*2].byte(i) == '#'
+            let down = i < art[r*2+1].len() && art[r*2+1].byte(i) == '#'
+            if !up && !down { continue }
+            let drop = i >= 33 && i < 41
+            let color = if drop { mix(p.cpu,p.bg,r*9) } else { mix(p.fg,p.bg,r*13) }
+            let glyph = if up && down { "█" } else if up { "▀" } else { "▄" }
+            put(mut g,x+i,y+r,1,glyph,color)
+        }
+    }
+    // A glint keeps the drop from reading as a letter-shaped blob.
+    let _ = terminal.put_str(mut g,x+35,y+3,"▌",terminal.style_fg_bg(rgb(mix(p.cpu,p.fg,70)),rgb(mix(p.cpu,p.bg,27))))
+}
