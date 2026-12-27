@@ -22,6 +22,7 @@ priv struct Probe {
     priv swap: u64 = 0
     priv folder: str = ""
     priv ports: Vec<u64> = []
+    priv unit: str = ""
     priv open: u64 = 0
 }
 priv struct State {
@@ -159,27 +160,33 @@ priv fn inspect(mut s: State,f: Frame) needs { std.sys.Fs } {
     for line in read("/proc/${t.pid}/status").lines() {
         if line.starts_with("VmSwap:") { b.swap = num(words(line.replace("\t"," "))[1])*1024 }
     }
+    for line in read("/proc/${t.pid}/cgroup").lines() {
+        if !line.starts_with("0::") { continue }
+        let u = describe(line[3..line.len()].clone()) ?? continue
+        b.unit = u.name.clone()
+        for o in f.units { if o.id == u.id { b.unit = o.name.clone() } }
+    }
     b.files = (std.sys.Fs.list("/proc/${t.pid}/fd") ?? []).len()
     b.folder = terminal.sanitize(std.sys.Fs.read_link("/proc/${t.pid}/cwd") ?? "")
     s.probe = move b
 }
 
-priv fn interactive(move frames: Vec<Frame>, period: u64, cap: u64, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, Native, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn interactive(move frames: Vec<Frame>, cap: u64, args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, Native, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let s = State { replay: !frames.is_empty(), frozen: !frames.is_empty() }
     let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
-    if args.contains("--config") {
-        let config = read(opt(args,"--config",""))
-        if config.is_empty() { std.sys.Stdio.eprintln("Empty or unreadable preset"); return 2 }
+    if has(args,"config") {
+        let config = read(flag_text(args,"config"))
+        if config.is_empty() { return complain("${flag_text(args,"config")} is empty or unreadable") }
         preset(mut s,config)
     } else if !home.is_empty() {
         s.path = "$home/.systole.conf"
         preset(mut s,read(s.path))
     }
-    if args.contains("--interval") { s.ms = period/1000000 }
+    s.ms = flag_num(args,"interval",s.ms)
     let saved = preferences(s)
-    let h = terminal.Host.open_options(terminal.HostOptions { mouse: !args.contains("--no-mouse"), probes: false, kitty: false })
+    let h = terminal.Host.open_options(terminal.HostOptions { mouse: !has(args,"no-mouse"), probes: false, kitty: false })
     defer { let _ = h.close() }
-    if !h.is_tty() { std.sys.Stdio.eprintln("Use systole snapshot for non-interactive output"); return 2 }
+    if !h.is_tty() { return complain("The dashboard needs a terminal. Try systole status") }
     let u = terminal.Screen.from_caps(terminal.caps_from_env(),.Dark,80,24)
     let buf = Vec.filled<u8>(4096,0)
     let w = if s.replay { Watch {} } else { watch() }

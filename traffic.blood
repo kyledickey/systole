@@ -104,7 +104,7 @@ priv fn hunt(mut w: Watch) needs { std.sys.Fs } {
     }
 }
 priv fn traffic_by_process(mut f: Frame,prev: Frame,mut w: Watch) needs { std.sys.Fs, Native } {
-    if prev.link_ns != 0 && sub(f.time_ns,prev.link_ns) < 1000000000 {
+    if !w.eager && prev.link_ns != 0 && sub(f.time_ns,prev.link_ns) < 1000000000 {
         f.link_ns = prev.link_ns
         f.links = prev.links.clone()
     } else {

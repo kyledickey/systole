@@ -83,8 +83,10 @@ priv fn diagnose(frames: Vec<Frame>,at: u64) -> Vec<Finding> {
     let waiting: Vec<str> = []
     for t in f.tasks {
         if t.state != "D" || from == at { continue }
-        let held = true
-        for i in from..=at { let same = false; for o in frames[i].tasks { if o.pid == t.pid && o.state == "D" { same = true; break } }; if !same { held = false; break } }
+        let held = for i in from..=at {
+            let same = for o in frames[i].tasks { if o.pid == t.pid && o.state == "D" { break true } } else { false }
+            if !same { break false }
+        } else { true }
         if held { waiting.push(t.name.clone()) }
     }
     if !waiting.is_empty() { out.push(Finding { level: 2, area: "disk", title: if waiting.len() == 1 { "${waiting[0]} cannot continue" } else { "${waiting.len()} processes cannot continue" }, detail: "Stuck inside the kernel the whole time, usually on storage or a network drive: ${std.text.join(waiting.slice(0,std.num.min(5,waiting.len())),", ")}.", advice: "Check the disk or network mount they use. They cannot be ended until it answers." }) }

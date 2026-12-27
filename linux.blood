@@ -38,6 +38,8 @@ priv extern service Native {
     @indirect fn clients(fp: u64, dev: u64, mut count: u32, @ptr mut data: [u64]) -> i32;
     @target(os: "linux", os: "macos") fn signal(pid: i32, sig: i32) -> i32 = "kill";
     @target(os: "linux", os: "macos") fn nice(which: i32,pid: i32,value: i32) -> i32 = "setpriority";
+    @target(os: "linux", os: "macos") fn mode(@ptr path: [u8],bits: u32) -> i32 = "chmod";
+    @target(os: "linux", os: "macos") fn tty(fd: i32) -> i32 = "isatty";
     @target(os: "linux", os: "macos") fn self_pid() -> i32 = "getpid";
     @target(os: "linux") fn conf(k: i32) -> i64 = "sysconf";
 }

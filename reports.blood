@@ -1,0 +1,296 @@
+namespace systole
+
+@derive(std.Json)
+priv struct Proc {
+    priv pid: u64
+    priv name: str
+    priv user: str
+    priv command: str
+    priv cpu_percent: f64
+    priv memory_bytes: u64
+    priv threads: u64
+    priv state: str
+    priv nice: i64
+    priv parent: u64
+    priv download_bytes_per_second: u64
+    priv upload_bytes_per_second: u64
+}
+@derive(std.Json)
+priv struct ProcDetail {
+    priv process: Proc
+    priv running_seconds: u64
+    priv cpu_seconds: u64
+    priv parents: str
+    priv service: str
+    priv folder: str
+    priv open_files: u64
+    priv swapped_bytes: u64
+    priv read_bytes_per_second: u64
+    priv write_bytes_per_second: u64
+    priv gpu_memory_bytes: u64
+    priv connections: Vec<Link>
+}
+@derive(std.Json)
+priv struct Service {
+    priv id: str
+    priv name: str
+    priv kind: str
+    priv state: str
+    priv image: str
+    priv cpu_percent: f64
+    priv memory_bytes: u64
+    priv processes: u64
+    priv read_bytes_per_second: u64
+    priv write_bytes_per_second: u64
+}
+@derive(std.Json)
+priv struct AppTraffic {
+    priv app: str
+    priv pids: Vec<u64>
+    priv connections: u64
+    priv download_bytes_per_second: u64
+    priv upload_bytes_per_second: u64
+}
+@derive(std.Json)
+priv struct NetReport {
+    priv download_bytes_per_second: u64
+    priv upload_bytes_per_second: u64
+    priv apps: Vec<AppTraffic>
+    priv connections: Vec<Link>
+    priv listening: Vec<Link>
+}
+@derive(std.Json)
+priv struct WhyReport {
+    priv healthy: bool
+    priv condition: str
+    priv findings: Vec<Finding>
+}
+@derive(std.Json)
+priv struct DiskReport {
+    priv mounts: Vec<Mount>
+    priv devices: Vec<Counter>
+}
+
+priv fn proc_of(s: State,t: Task) -> Proc {
+    let p = Proc { pid: t.pid, name: info_name(s,t), user: "", command: "", cpu_percent: t.cpu10.to_f64()/10.0, memory_bytes: t.rss, threads: t.threads, state: state_word(t.state), nice: t.nice, parent: t.parent, download_bytes_per_second: t.down, upload_bytes_per_second: t.up }
+    if s.info.get_view(t.pid) is .Some(k) { p.user = k.user.clone(); p.command = k.args.clone() }
+    p
+}
+priv fn service_of(u: Unit) -> Service {
+    Service { id: u.id.clone(), name: terminal.sanitize(u.name), kind: u.kind.clone(), state: terminal.sanitize(u.state), image: terminal.sanitize(u.image), cpu_percent: u.cpu10.to_f64()/10.0, memory_bytes: u.memory, processes: u.pids, read_bytes_per_second: u.read, write_bytes_per_second: u.write }
+}
+/// Samples for `ms`, spread over at least two frames.
+priv fn watch_for(mut w: Watch,ms: u64) -> Vec<Frame> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, Native } {
+    let frames: Vec<Frame> = [observe(mut w,Frame {})]
+    let steps = std.num.max(1,ms/500)
+    for i in 0..steps {
+        let due = frames[0].time_ns+ms*1000000*(i+1)/steps
+        std.time.sleep(std.time.nanos(sub(due,std.perf.now_ns())))
+        let f = observe(mut w,frames[frames.len()-1])
+        retain(mut frames,move f,4000)
+    }
+    frames
+}
+priv fn traffic_by_app(frames: Vec<Frame>,s: State) -> Vec<AppTraffic> {
+    let apps: Vec<AppTraffic> = []
+    let index: Map<str,u64> = Map.new()
+    let f = frames[frames.len()-1]
+    let names: Map<u64,str> = Map.new()
+    for t in f.tasks { names.insert(t.pid,info_name(s,t)) }
+    for l in f.links {
+        if l.listening { continue }
+        let name = names.lookup(l.pid) ?? "another user's process"
+        let at = index.lookup(name) ?? NONE
+        if at == NONE { at = apps.len(); index.insert(name.clone(),at); apps.push(AppTraffic { app: move name, pids: [], connections: 0, download_bytes_per_second: 0, upload_bytes_per_second: 0 }) }
+        apps[at].connections += 1
+        apps[at].download_bytes_per_second += l.down
+        apps[at].upload_bytes_per_second += l.up
+        if l.pid != 0 && !apps[at].pids.contains(l.pid) { apps[at].pids.push(l.pid) }
+    }
+    apps.sort_by { a,b =>
+        let x = a.download_bytes_per_second+a.upload_bytes_per_second
+        let y = b.download_bytes_per_second+b.upload_bytes_per_second
+        if x != y { y.cmp(x) } else { b.connections.cmp(a.connections) }
+    }
+    apps
+}
+
+priv fn meter(pen: Pen,v: u64,top: u64,w: u64,color: u64) -> str {
+    let n = std.num.min(w,(rate(v,top,w*10)+5)/10)
+    "${tint(pen,std.text.repeat("━",n),color)}${quiet(pen,std.text.repeat("─",w-n))}"
+}
+priv fn verdict(pen: Pen,frames: Vec<Frame>,brief: bool) -> str {
+    let p = shades(0)
+    let found = diagnose(frames,frames.len()-1)
+    let out = ""
+    if found.is_empty() { return "${tint(pen,"●",p.disk)} Nothing looks wrong\n" }
+    for f in found {
+        let color = if f.level == 3 { p.cpu } else if f.level == 2 { p.mem } else { p.net }
+        out.push("${tint(pen,"●",color)} ${strong(pen,terminal.sanitize(f.title))}${if f.pid > 0 && !brief { quiet(pen,"  pid ${f.pid}") } else { "" }}\n")
+        if brief { continue }
+        out.push("  ${terminal.sanitize(f.detail)}\n")
+        if !f.advice.is_empty() { out.push("  ${quiet(pen,f.advice)}\n") }
+        out.push("\n")
+    }
+    if brief { out.push("  ${quiet(pen,"systole why explains")}\n") }
+    out
+}
+priv fn status_text(pen: Pen,frames: Vec<Frame>,s: State) -> str {
+    let p = shades(0)
+    let f = frames[frames.len()-1]
+    let out = "${strong(pen,if s.host.is_empty() { "this machine" } else { s.host })}  ${quiet(pen,"${s.os}   up ${age(f.uptime)}   ${f.count} processes")}\n\n"
+    let heat = if f.cpu_temp10 > 0 { "   ${f.cpu_temp10/10}°C" } else { "" }
+    out.push("cpu      ${meter(pen,metric(f,0),1000,20,p.cpu)} ${pad(percent(metric(f,0)),5)}   ${f.cores} threads$heat${if f.load.is_empty() { "" } else { "   load ${f.load}" }}\n")
+    out.push("memory   ${meter(pen,metric(f,1),1000,20,p.mem)} ${pad(percent(metric(f,1)),5)}   ${units(sub(f.total,f.available))} of ${units(f.total)}${if f.swap > 0 { "   ${units(sub(f.swap,f.swap_free))} swapped" } else { "" }}\n")
+    for g in f.gpus { out.push("gpu      ${meter(pen,g.busy10,1000,20,p.gpu)} ${pad(percent(g.busy10),5)}   ${units(g.used)} of ${units(g.total)}   ${g.temp10/10}°C   ${terminal.sanitize(g.name)}\n") }
+    for m in f.mounts { let used = rate(m.used,m.total,1000); out.push("disk     ${meter(pen,used,1000,20,p.disk)} ${pad(percent(used),5)}   ${units(sub(m.total,m.used))} free on ${terminal.sanitize(m.path)}\n") }
+    out.push("\nreading ${units(traffic(f.disks,false))}/s   writing ${units(traffic(f.disks,true))}/s   down ${units(traffic(f.networks,false))}/s   up ${units(traffic(f.networks,true))}/s\n\n")
+    out.push(top_text(pen,f,s,"","cpu",5))
+    out.push("\n")
+    out.push(verdict(pen,frames,true))
+    out
+}
+priv fn chosen_tasks(f: Frame,s: State,text: str,sort: str,limit: u64) -> Vec<u64> {
+    let want = std.text.ascii_lower_str(text)
+    let ids: Vec<u64> = []
+    for i in 0..f.tasks.len() {
+        let t = f.tasks[i]
+        if !want.is_empty() {
+            let hit = "${t.pid}" == want || std.text.ascii_lower_str(t.name).contains(want)
+            if !hit { if s.info.get_view(t.pid) is .Some(k) { hit = k.search.contains(want) } }
+            if !hit || t.pid == f.monitor_pid { continue }
+        }
+        ids.push(i)
+    }
+    if sort == "cpu" { ids.sort_by { a,b => if f.tasks[a].cpu10 != f.tasks[b].cpu10 { f.tasks[b].cpu10.cmp(f.tasks[a].cpu10) } else { f.tasks[b].rss.cmp(f.tasks[a].rss) } } }
+    if sort == "memory" { ids.sort_by { a,b => f.tasks[b].rss.cmp(f.tasks[a].rss) } }
+    if sort == "network" { ids.sort_by { a,b => (f.tasks[b].down+f.tasks[b].up).cmp(f.tasks[a].down+f.tasks[a].up) } }
+    if sort == "name" { ids.sort_by { a,b => std.text.ascii_lower_str(f.tasks[a].name).cmp(std.text.ascii_lower_str(f.tasks[b].name)) } }
+    ids.truncate(std.num.min(limit,ids.len()))
+    ids
+}
+priv fn top_text(pen: Pen,f: Frame,s: State,text: str,sort: str,limit: u64) -> str {
+    let p = shades(0)
+    let rows: Vec<Vec<str>> = []
+    let net = sort == "network"
+    for i in chosen_tasks(f,s,text,sort,limit) {
+        let t = f.tasks[i]
+        let k = proc_of(s,t)
+        rows.push(["${t.pid}",dec(t.cpu10),units(t.rss),if net { units(t.down) } else { "${t.threads}" },if net { units(t.up) } else { k.user.clone() },k.name.clone(),k.command.clone()])
+    }
+    if rows.is_empty() { return "No process matches $text\n" }
+    grid(pen,[">pid",">cpu %",">memory",if net { ">down/s" } else { ">threads" },if net { ">up/s" } else { "user" },"name","arguments"],rows,[1,p.cpu,p.mem,if net { p.net } else { 1 },if net { p.net } else { 1 },0,1])
+}
+priv fn chosen_units(f: Frame,text: str,sort: str,limit: u64) -> Vec<Unit> {
+    let want = std.text.ascii_lower_str(text)
+    let out: Vec<Unit> = []
+    for u in f.units { if want.is_empty() || std.text.ascii_lower_str("${u.name} ${u.image} ${u.kind}").contains(want) { out.push(u.clone()) } }
+    if sort == "memory" { out.sort_by { a,b => b.memory.cmp(a.memory) } }
+    if sort == "disk" { out.sort_by { a,b => (b.read+b.write).cmp(a.read+a.write) } }
+    if sort == "name" { out.sort_by { a,b => std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name)) } }
+    out.truncate(std.num.min(limit,out.len()))
+    out
+}
+priv fn services_text(pen: Pen,list: Vec<Unit>) -> str {
+    let p = shades(0)
+    let rows: Vec<Vec<str>> = []
+    for u in list {
+        let off = u.path.is_empty()
+        rows.push([if off { "" } else { dec(u.cpu10) },if off { "" } else { units(u.memory) },if off { "" } else { units(u.read) },if off { "" } else { units(u.write) },if off { "" } else { "${u.pids}" },u.kind.clone(),terminal.sanitize(u.name),terminal.sanitize(if u.image.is_empty() { u.state } else { "${u.state}  ${u.image}" })])
+    }
+    if rows.is_empty() { return "No service or container matches\n" }
+    grid(pen,[">cpu %",">memory",">read/s",">write/s",">procs","kind","name","state"],rows,[p.cpu,p.mem,p.disk,p.disk,1,1,0,1])
+}
+priv fn net_report(frames: Vec<Frame>,s: State,limit: u64) -> NetReport {
+    let f = frames[frames.len()-1]
+    let r = NetReport { download_bytes_per_second: traffic(f.networks,false), upload_bytes_per_second: traffic(f.networks,true), apps: traffic_by_app(frames,s), connections: [], listening: [] }
+    r.apps.truncate(std.num.min(limit,r.apps.len()))
+    for l in f.links { if l.listening { r.listening.push(l.clone()) } else if r.connections.len() < limit { r.connections.push(l.clone()) } }
+    r
+}
+priv fn net_text(pen: Pen,r: NetReport,f: Frame,s: State) -> str {
+    let p = shades(0)
+    let name = Map.new<u64,str>()
+    for t in f.tasks { name.insert(t.pid,info_name(s,t)) }
+    let out = "down ${tint(pen,"${units(r.download_bytes_per_second)}/s",p.net)}   up ${tint(pen,"${units(r.upload_bytes_per_second)}/s",p.net)}\n\n"
+    let apps: Vec<Vec<str>> = []
+    for a in r.apps { apps.push([units(a.download_bytes_per_second),units(a.upload_bytes_per_second),"${a.connections}",a.app.clone()]) }
+    if !apps.is_empty() { out.push(grid(pen,[">down/s",">up/s",">open","app"],apps,[p.net,p.net,1,0])); out.push("\n") }
+    let links: Vec<Vec<str>> = []
+    for l in r.connections { links.push([units(l.down),units(l.up),"${l.rtt_us/1000} ms",name.lookup(l.pid) ?? "",l.remote.clone()]) }
+    if !links.is_empty() { out.push(grid(pen,[">down/s",">up/s",">delay","app","connected to"],links,[p.net,p.net,1,0,1])); out.push("\n") }
+    let ports: Vec<Vec<str>> = []
+    for l in r.listening { ports.push([l.local.clone(),if l.pid > 0 { "${l.pid}" } else { "" },name.lookup(l.pid) ?? ""]) }
+    ports.sort_by { a,b => port_of(a[0]).cmp(port_of(b[0])) }
+    if !ports.is_empty() { out.push(grid(pen,["listening on",">pid","app"],ports,[0,1,0])) }
+    out
+}
+priv fn port_of(address: str) -> u64 { num(address[(std.text.rfind(address,":") ?? 0)+1..address.len()]) }
+
+priv fn detail_of(mut s: State,mut w: Watch,pid: u64) -> Option<(ProcDetail,Frame)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, Native } {
+    let a = observe(mut w,Frame {})
+    let at = NONE
+    for i in 0..a.tasks.len() { if a.tasks[i].pid == pid { at = i } }
+    if at == NONE { return .None }
+    s.pick = pid
+    s.pick_start = a.tasks[at].start
+    learn(mut s,a)
+    inspect(mut s,a)
+    std.time.sleep(std.time.nanos(1000000000))
+    let f = observe(mut w,a)
+    inspect(mut s,f)
+    let i = task_at(f,pid,s.pick_start)
+    if i == NONE { return .None }
+    let t = f.tasks[i]
+    let vram: u64 = 0
+    for g in f.gpus { for c in g.clients { if c.pid == pid { vram += c.bytes } } }
+    let b = s.probe
+    let links: Vec<Link> = []
+    for l in f.links { if l.pid == pid { links.push(l.clone()) } }
+    .Some((ProcDetail { process: proc_of(s,t), running_seconds: sub(f.uptime,t.start/std.num.max(1,f.hz)), cpu_seconds: t.ticks/std.num.max(1,f.hz), parents: lineage(f,s,t), service: b.unit.clone(), folder: b.folder.clone(), open_files: b.files, swapped_bytes: b.swap, read_bytes_per_second: b.read_rate, write_bytes_per_second: b.write_rate, gpu_memory_bytes: vram, connections: move links },f))
+}
+priv fn detail_text(pen: Pen,d: ProcDetail) -> str {
+    let p = shades(0)
+    let k = d.process
+    let out = "${strong(pen,k.name)}  ${quiet(pen,"pid ${k.pid}")}\n"
+    if !k.command.is_empty() { out.push("${quiet(pen,k.command)}\n") }
+    out.push("\n")
+    let facts: Vec<(str,str)> = [
+        ("cpu",tint(pen,"${std.text.show(k.cpu_percent)}%",p.cpu)),("memory",tint(pen,units(k.memory_bytes),p.mem)),
+        ("swapped",if d.swapped_bytes > 0 { units(d.swapped_bytes) } else { "" }),("gpu memory",if d.gpu_memory_bytes > 0 { tint(pen,units(d.gpu_memory_bytes),p.gpu) } else { "" }),
+        ("disk","${units(d.read_bytes_per_second)}/s read, ${units(d.write_bytes_per_second)}/s written"),("network","${units(k.download_bytes_per_second)}/s down, ${units(k.upload_bytes_per_second)}/s up"),
+        ("state",k.state.clone()),("user",k.user.clone()),("running",age(d.running_seconds)),("cpu time",age(d.cpu_seconds)),
+        ("threads","${k.threads}"),("nice","${k.nice}"),("open files",if d.open_files > 0 { "${d.open_files}" } else { "" }),
+        ("folder",d.folder.clone()),("service",d.service.clone()),("started by",d.parents.clone()),
+    ]
+    for f in facts { if !f.1.is_empty() { out.push("${quiet(pen,left(f.0,12))}${f.1}\n") } }
+    let rows: Vec<Vec<str>> = []
+    for l in d.connections { rows.push([units(l.down),units(l.up),if l.listening { "listening on ${l.local}" } else { l.remote.clone() }]) }
+    if !rows.is_empty() { out.push("\n"); out.push(grid(pen,[">down/s",">up/s","connection"],rows,[p.net,p.net,0])) }
+    out
+}
+priv fn disks_text(pen: Pen,f: Frame) -> str {
+    let p = shades(0)
+    let space: Vec<Vec<str>> = []
+    for m in f.mounts { space.push([percent(rate(m.used,m.total,1000)),units(sub(m.total,m.used)),units(m.total),m.kind.clone(),terminal.sanitize(m.path)]) }
+    let out = grid(pen,[">used",">free",">size","type","mounted at"],space,[p.disk,0,1,1,0])
+    let rows: Vec<Vec<str>> = []
+    for d in f.disks { if d.a+d.b > 0 { rows.push([percent(d.busy10),units(d.first),units(d.second),units(d.a),units(d.b),d.name.clone()]) } }
+    if !rows.is_empty() { out.push("\n"); out.push(grid(pen,[">busy",">read/s",">write/s",">read",">written","device"],rows,[p.disk,p.disk,p.disk,1,1,0])) }
+    out
+}
+priv fn gpu_text(pen: Pen,f: Frame,s: State) -> str {
+    let p = shades(0)
+    if f.gpus.is_empty() { return "No supported GPU found. Systole reads NVIDIA and AMD cards on Linux\n" }
+    let out = ""
+    for g in f.gpus {
+        out.push("${strong(pen,terminal.sanitize(g.name))}\n")
+        out.push("busy     ${meter(pen,g.busy10,1000,20,p.gpu)} ${pad(percent(g.busy10),5)}   ${g.mhz} MHz   ${g.temp10/10}°C${if g.watts10 > 0 { "   ${g.watts10/10} W" } else { "" }}\n")
+        out.push("memory   ${meter(pen,g.used,std.num.max(1,g.total),20,p.gpu)} ${pad(percent(rate(g.used,g.total,1000)),5)}   ${units(g.used)} of ${units(g.total)}\n")
+        let rows: Vec<Vec<str>> = []
+        for c in g.clients { let name = ""; for t in f.tasks { if t.pid == c.pid { name = info_name(s,t) } }; rows.push([units(c.bytes),"${c.pid}",name]) }
+        if !rows.is_empty() { out.push("\n"); out.push(grid(pen,[">memory",">pid","app"],rows,[p.gpu,1,0])) }
+        out.push("\n")
+    }
+    out
+}

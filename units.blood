@@ -142,7 +142,7 @@ priv fn measure_unit(mut u: Unit,physical: Vec<str>) needs { std.sys.Fs } {
 }
 priv fn units_of(mut f: Frame,prev: Frame,mut w: Watch) needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
     if std.os.target_os() != 0u8 { return }
-    if prev.unit_ns != 0 && sub(f.time_ns,prev.unit_ns) < 2000000000 {
+    if !w.eager && prev.unit_ns != 0 && sub(f.time_ns,prev.unit_ns) < 2000000000 {
         f.units = prev.units.clone()
         f.unit_ns = prev.unit_ns
         return

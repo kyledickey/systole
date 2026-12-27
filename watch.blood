@@ -14,6 +14,8 @@ priv struct Watch {
     priv walked: u64 = 0
     priv stale: bool = false
     priv engine: str = ""
+    /// Short-lived commands cannot wait for the slower readings to come round.
+    priv eager: bool = false
     priv containers: Vec<DockerEntry> = []
 }
 priv fn watch() -> Watch needs { Native } { Watch { gpu: open_gpu() } }
