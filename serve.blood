@@ -49,6 +49,7 @@ priv const NEAR: u64 = 9223372036854775808
 priv const FAR: u64 = 9223372036854775809
 priv const MOST: u64 = 96
 
+@derive(Copy)
 priv enum Moved { Some { n: u64 }, Blocked, Ended }
 
 priv fn receive(fd: i32,mut into: std.bytes.Bytes) -> Moved needs { std.sys.Net } {
