@@ -13,6 +13,8 @@ pub struct Task {
     pub nice: i64 = 0
     pub state: str = ""
     pub parent: u64 = 0
+    pub down: u64 = 0
+    pub up: u64 = 0
 }
 
 @derive(std.Json)
@@ -55,6 +57,37 @@ pub struct Mount {
     pub total: u64
 }
 
+/// A systemd unit or container, measured by its control group.
+@derive(std.Json)
+pub struct Unit {
+    pub id: str
+    pub name: str
+    pub kind: str
+    pub state: str = "running"
+    pub image: str = ""
+    pub path: str = ""
+    pub cpu_us: u64 = 0
+    pub cpu10: u64 = 0
+    pub memory: u64 = 0
+    pub pids: u64 = 0
+    pub a: u64 = 0
+    pub b: u64 = 0
+    pub read: u64 = 0
+    pub write: u64 = 0
+}
+
+/// One TCP socket. `pid` is 0 when it belongs to a process we may not look into.
+@derive(std.Json)
+pub struct Link {
+    pub pid: u64
+    pub local: str
+    pub remote: str
+    pub listening: bool = false
+    pub down: u64 = 0
+    pub up: u64 = 0
+    pub rtt_us: u64 = 0
+}
+
 @derive(std.Json)
 pub struct Frame {
     pub seq: u64 = 0
@@ -88,6 +121,12 @@ pub struct Frame {
     pub monitor_pid: u64 = 0
     pub groups: Vec<str> = []
     pub sockets: Vec<str> = []
+    /// Percent of the last ten seconds that work stalled, in tenths: cpu, memory, memory (all), io, io (all).
+    pub pressure: Vec<u64> = []
+    pub units: Vec<Unit> = []
+    pub unit_ns: u64 = 0
+    pub links: Vec<Link> = []
+    pub link_ns: u64 = 0
     pub hz: u64 = 100
     pub cores: u64 = 0
 }
@@ -166,4 +205,5 @@ priv fn thin(mut f: Frame) {
     while n < f.tasks.len() && f.tasks[n].load10 > 0 { n += 1 }
     // A fresh copy, because truncating would keep the room for every process in every retained frame.
     f.tasks = f.tasks.slice(0, std.num.min(f.tasks.len(), n + 40))
+    f.links = []
 }

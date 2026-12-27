@@ -26,6 +26,9 @@ priv extern service Native {
     @target(os: "windows") fn rss(handle: u64,@ptr mut data: [u64],size: u32) -> i32 = "K32GetProcessMemoryInfo";
     @target(os: "linux") fn load(name: std.ffi.CStr, mode: i32) -> u64 = "dlopen";
     @target(os: "linux") fn symbol(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    @target(os: "linux") fn socket(family: i32,kind: i32,proto: i32) -> i32 = "socket";
+    @target(os: "linux") fn ask(fd: i32,@ptr data: [u8],size: u64,flags: i32) -> i64 = "send";
+    @target(os: "linux") fn answer(fd: i32,@ptr mut data: [u8],size: u64,flags: i32) -> i64 = "recv";
     @target(os: "linux") fn space(@ptr path: [u8], @ptr mut data: [u64]) -> i32 = "statvfs";
     @indirect fn text(fp: u64, dev: u64, @ptr mut data: [u8], size: u32) -> i32;
     @indirect fn init(fp: u64) -> i32;
@@ -74,6 +77,25 @@ priv fn parse_task(pid: u64, line: str, page: u64) -> Option<Task> {
         }
     }
     .None
+}
+
+priv fn stalled(line: str) -> u64 {
+    for w in words(line) {
+        if !w.starts_with("avg10=") { continue }
+        let v = w[6..w.len()].clone().split(".")
+        return num(v[0])*10+(if v.len() > 1 && v[1].len() > 0 { (v[1].byte(0)-'0').to_u64() } else { 0 })
+    }
+    0
+}
+priv fn pressure() -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    for k in ["cpu","memory","io"] {
+        let lines = read("/proc/pressure/$k").lines()
+        if lines.is_empty() { return [] }
+        out.push(stalled(lines[0]))
+        if k != "cpu" { out.push(if lines.len() > 1 { stalled(lines[1]) } else { 0 }) }
+    }
+    out
 }
 
 priv fn collect() -> Frame needs { std.sys.Fs, Native } {
@@ -125,6 +147,7 @@ priv fn collect() -> Frame needs { std.sys.Fs, Native } {
             f.disks.push(Counter { name: w[2].clone(), a: num(w[5])*512, b: num(w[9])*512, busy_ms: if w.len() > 12 { num(w[12]) } else { 0 } })
         }
     }
+    f.pressure = pressure()
     let page = Native.conf(30).to_u64()
     for e in std.sys.Fs.list("/proc") ?? [] {
         let pid = num(e.name)

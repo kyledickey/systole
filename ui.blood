@@ -182,21 +182,16 @@ priv fn interactive(move frames: Vec<Frame>, period: u64, cap: u64, args: Vec<st
     if !h.is_tty() { std.sys.Stdio.eprintln("Use systole snapshot for non-interactive output"); return 2 }
     let u = terminal.Screen.from_caps(terminal.caps_from_env(),.Dark,80,24)
     let buf = Vec.filled<u8>(4096,0)
-    let gpu = if s.replay { 0 } else { open_gpu() }
+    let w = if s.replay { Watch {} } else { watch() }
     if !s.replay && std.os.target_os() == 0u8 { introduce(mut s) }
     let rev: u64 = 0
     let due: u64 = 0
     let hits: Vec<Hit> = []
     loop {
         if !s.frozen && std.perf.now_ns() >= due {
-            let f = collect()
+            let f = observe(mut w,if frames.is_empty() { Frame {} } else { frames[frames.len()-1].clone() })
             // The first reading has nothing to compare with, so follow it quickly.
             due = f.time_ns + (if frames.is_empty() { 100 } else { s.ms })*1000000
-            if !frames.is_empty() {
-                let prev = frames[frames.len()-1]
-                measure(mut f,prev)
-                extras(mut f,prev,gpu)
-            } else { extras(mut f,Frame {},gpu) }
             learn(mut s,f)
             retain(mut frames,move f,cap)
             s.pos = frames.len()-1

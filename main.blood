@@ -95,15 +95,13 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             std.sys.Stdio.eprintln(HELP)
             return 2
         }
-        let gpu = if cmd == "top" || cmd == "inspect" { 0 } else { open_gpu() }
-        let prev = collect()
+        let w = watch()
+        let prev = observe(mut w,Frame {})
         let n: u64 = 0
         loop {
             let due = prev.time_ns + period
             std.time.sleep(std.time.nanos(sub(due,std.perf.now_ns())))
-            let f = collect()
-            measure(mut f,prev)
-            if cmd != "top" && cmd != "inspect" { extras(mut f,prev,gpu) }
+            let f = observe(mut w,prev)
             let result = ""
             if cmd == "top" { result = std.json.encode(f.tasks.slice(0,std.num.min(limit,f.tasks.len()))) }
             else if cmd == "inspect" {
