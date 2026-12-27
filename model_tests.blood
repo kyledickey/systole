@@ -285,3 +285,49 @@ test "stalled time parses to tenths" {
     assert stalled("some avg10=86.73 avg60=87.28 avg300=89.06 total=1") == 867
     assert stalled("full avg10=0.00 avg60=0.00 avg300=0.00 total=0") == 0
 }
+
+priv fn refused(args: Vec<str>) -> str { match parse_args(args) { .Ok(_) => "", .Err(why) => why.clone() } }
+test "the command line explains mistakes and leaves the measured command's flags alone" {
+    assert refused(["tpo"]).contains("mean top")
+    assert refused(["top","--limt","3"]).contains("--limit")
+    assert refused(["top","--limit","0"]).contains("cannot be 0")
+    assert refused(["--interval","5"]).contains("20 to 60000")
+    assert refused(["top","--sort"]).contains("needs a value")
+    let .Ok(a) = parse_args(["run","--json","make","-j8","--json"]) else { assert false; return }
+    assert a.words == ["make","-j8","--json"]
+    assert has(a,"json")
+    let .Ok(b) = parse_args(["top","-n","4","--sort=memory","code"]) else { assert false; return }
+    assert flag_num(b,"limit",0) == 4
+    assert flag_text(b,"sort") == "memory"
+    assert b.words == ["code"]
+}
+test "every command has help and known options" {
+    let names = flag_list().map { f => f.name.clone() }
+    for v in verbs() {
+        assert !verb_help(Pen {},v).is_empty()
+        for f in words(v.flags) { assert names.contains(f) }
+        for e in v.examples { assert e.starts_with("systole ${v.name}") }
+    }
+}
+test "a measured command counts its children and grandchildren but not strangers" {
+    provide { std.sys.MemFs } {
+        let all: Vec<Member> = []
+        let f = Frame { time_ns: 5, tasks: [
+            Task { pid: 12, start: 1, parent: 11, name: "cc", ticks: 7, rss: 30 },
+            Task { pid: 11, start: 1, parent: 10, name: "make", ticks: 2, rss: 20 },
+            Task { pid: 10, start: 1, parent: 1, name: "sh", ticks: 1, rss: 10 },
+            Task { pid: 99, start: 1, parent: 1, name: "other", ticks: 500, rss: 900 },
+        ] }
+        assert follow(mut all,f,10) == (10,60,3)
+        // The parent exits and its child is adopted by init, but still belongs to the command.
+        let g = Frame { time_ns: 9, tasks: [Task { pid: 12, start: 1, parent: 1, name: "cc", ticks: 9, rss: 40 }] }
+        assert follow(mut all,g,10) == (2,40,1)
+        assert all.len() == 3
+    }
+}
+test "comparisons read as words and ignore noise" {
+    assert versus(80,100,"faster","slower") == "20% faster"
+    assert versus(300,100,"faster","slower") == "3.0× last time"
+    assert versus(101,100,"faster","slower") == "same as last time"
+    assert versus(5,0,"faster","slower").is_empty()
+}
