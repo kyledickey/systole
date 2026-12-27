@@ -1,0 +1,219 @@
+namespace systole
+
+/// One minute of history: every sample of the vitals, and once a second the apps behind them.
+priv struct Minute {
+    priv times: Vec<u64> = []
+    priv vitals: Vec<u64> = []
+    priv seconds: Vec<u64> = []
+    /// Where each second's apps end in `who` and `net`.
+    priv ends: Vec<u64> = []
+    /// Name, processor and memory packed as 20, 22 and 22 bits.
+    priv who: Vec<u64> = []
+    priv net: Vec<u64> = []
+}
+/// Hours of history in a few megabytes. Times are milliseconds of wall clock.
+priv struct Archive {
+    priv minutes: Vec<Minute> = []
+    priv keep: u64 = 360
+    priv names: Vec<str> = []
+    priv index: Map<str,u64> = Map.new()
+    priv spent: Map<u64,u64> = Map.new()
+    priv moved: Map<u64,u64> = Map.new()
+    priv since: u64 = 0
+    priv last: u64 = 0
+}
+priv const LANES: u64 = 5
+priv const FIELD: u64 = 4194304
+
+/// Kernel workers rename themselves all the time, and would each count as a new app.
+priv fn app_name(name: str) -> str { if name.starts_with("kworker") { "kernel workers" } else { name.clone() } }
+priv fn app_id(mut a: Archive,name: str) -> u64 {
+    if a.index.lookup(name) is .Some(i) { return i }
+    if a.names.len() >= 1000000 { return 0 }
+    a.names.push(name.clone())
+    a.index.insert(name.clone(),a.names.len()-1)
+    a.names.len()-1
+}
+priv fn first_time(a: Archive) -> u64 { if a.minutes.is_empty() { 0 } else { a.minutes[0].times[0] } }
+
+/// Adds one sample taken at `at`. Returns the time it was filed under, which never goes backwards.
+priv fn file_sample(mut a: Archive,s: State,f: Frame,at: u64) -> u64 {
+    let t = std.num.max(at,a.last+1)
+    let gap = std.num.min(f.elapsed_ns/1000000,60000)
+    a.last = t
+    let fresh = a.minutes.is_empty()
+    if !fresh { fresh = t >= a.minutes[a.minutes.len()-1].times[0]+60000 }
+    if fresh {
+        if !a.minutes.is_empty() {
+            // Copies are exact. Growing leaves up to half of a vector unused.
+            let old = a.minutes[a.minutes.len()-1].clone()
+            a.minutes[a.minutes.len()-1] = Minute { times: old.times.slice(0,old.times.len()), vitals: old.vitals.slice(0,old.vitals.len()), seconds: old.seconds.slice(0,old.seconds.len()), ends: old.ends.slice(0,old.ends.len()), who: old.who.slice(0,old.who.len()), net: old.net.slice(0,old.net.len()) }
+        }
+        if a.minutes.len() >= a.keep { let _ = a.minutes.try_remove(0) }
+        a.minutes.push(Minute {})
+    }
+    let end = a.minutes.len()-1
+    a.minutes[end].times.push(t)
+    for k in 0..LANES { a.minutes[end].vitals.push(metric(f,k)) }
+    for x in f.tasks {
+        if x.cpu10 == 0 && x.down+x.up == 0 { continue }
+        let id = app_id(mut a,app_name(info_name(s,x)))
+        let _ = a.spent.insert(id,(a.spent.lookup(id) ?? 0)+x.cpu10*gap)
+        let _ = a.moved.insert(id,(a.moved.lookup(id) ?? 0)+(x.down+x.up)*gap/1000)
+    }
+    a.since += gap
+    if a.since < 1000 { return t }
+    let held: Map<u64,u64> = Map.new()
+    for x in f.tasks { if x.rss > 0 { let id = app_id(mut a,app_name(info_name(s,x))); let _ = held.insert(id,(held.lookup(id) ?? 0)+x.rss) } }
+    let large: Vec<(u64,u64)> = []
+    for (id,v) in held.entries() { large.push((id,v)) }
+    large.sort_by { x,y => y.1.cmp(x.1) }
+    let chosen: Vec<u64> = []
+    for i in 0..std.num.min(8,large.len()) { chosen.push(large[i].0) }
+    for (id,v) in a.spent.entries() { if v/a.since >= 5 && !chosen.contains(id) { chosen.push(id) } }
+    for (id,v) in a.moved.entries() { if v > 0 && !chosen.contains(id) { chosen.push(id) } }
+    chosen.truncate(std.num.min(48,chosen.len()))
+    for id in chosen {
+        let cpu = std.num.min(FIELD-1,(a.spent.lookup(id) ?? 0)/a.since)
+        let mb = std.num.min(FIELD-1,(held.lookup(id) ?? 0)/1048576)
+        a.minutes[end].who.push(id*FIELD*FIELD+cpu*FIELD+mb)
+        a.minutes[end].net.push(a.moved.lookup(id) ?? 0)
+    }
+    a.minutes[end].seconds.push(t)
+    let total = a.minutes[end].who.len()
+    a.minutes[end].ends.push(total)
+    a.spent.clear()
+    a.moved.clear()
+    a.since = 0
+    t
+}
+
+/// At most about `points` rows of eleven numbers: seconds after `from`, five averages, five peaks.
+priv fn series(a: Archive,from: u64,to: u64,points: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if to <= from { return out }
+    // Buckets start at round times, so the picture does not shimmer as the window moves.
+    let step = std.num.max(1,(to-from)/std.num.max(1,points))
+    for nice in [1u64,250,500,1000,2000,5000,10000,15000,30000,60000,120000,300000,600000] { if step <= nice { step = nice; break } }
+    let sum = [0u64,0,0,0,0]
+    let top = [0u64,0,0,0,0]
+    let n: u64 = 0
+    let bucket: u64 = 0
+    let when: u64 = 0
+    for m in a.minutes {
+        if m.times[m.times.len()-1]+step < from || m.times[0] > to+step { continue }
+        for i in 0..m.times.len() {
+            let t = m.times[i]
+            if t+step < from || t > to+step { continue }
+            if n > 0 && t/step != bucket { put_row(mut out,when,n,from,sum,top); n = 0; when = 0; for k in 0..LANES { sum[k] = 0; top[k] = 0 } }
+            bucket = t/step
+            n += 1
+            when += t
+            for k in 0..LANES { let v = m.vitals[i*LANES+k]; sum[k] += v; top[k] = std.num.max(top[k],v) }
+        }
+    }
+    if n > 0 { put_row(mut out,when,n,from,sum,top) }
+    out
+}
+priv fn put_row(mut out: Vec<f32>,when: u64,n: u64,from: u64,sum: [u64; 5],top: [u64; 5]) {
+    out.push(((when/n).to_f64()-from.to_f64()).to_f32()/1000.0)
+    for k in 0..LANES { out.push((sum[k].to_f64()/n.to_f64()).to_f32()) }
+    for k in 0..LANES { out.push(top[k].to_f32()) }
+}
+
+@derive(std.Json)
+priv struct Share {
+    priv app: str
+    /// Average and highest use over the range, in tenths of a percent of one core.
+    priv cpu10: u64 = 0
+    priv peak10: u64 = 0
+    /// Average over the stretch of the same length just before.
+    priv was10: u64 = 0
+    priv memory: u64 = 0
+    priv network: u64 = 0
+}
+@derive(std.Json)
+priv struct RangeReport {
+    priv from: u64
+    priv to: u64
+    priv average: Vec<u64> = []
+    priv peak: Vec<u64> = []
+    priv before: Vec<u64> = []
+    priv apps: Vec<Share> = []
+}
+/// Which apps were responsible between two moments, and what they did just before.
+priv fn attribute(a: Archive,from: u64,to: u64) -> RangeReport {
+    let r = RangeReport { from, to, average: [0,0,0,0,0], peak: [0,0,0,0,0], before: [0,0,0,0,0] }
+    let start = sub(from,to-from)
+    let n: u64 = 0
+    let earlier: u64 = 0
+    let seconds: u64 = 0
+    let old: u64 = 0
+    let at: Map<u64,u64> = Map.new()
+    for m in a.minutes {
+        if m.times[m.times.len()-1]+1000 < start || m.times[0] > to+1000 { continue }
+        for i in 0..m.times.len() {
+            let t = m.times[i]
+            if t < start || t > to { continue }
+            if t >= from { n += 1 } else { earlier += 1 }
+            for k in 0..LANES {
+                let v = m.vitals[i*LANES+k]
+                if t < from { r.before[k] += v; continue }
+                r.average[k] += v
+                r.peak[k] = std.num.max(r.peak[k],v)
+            }
+        }
+        for i in 0..m.seconds.len() {
+            // A second is stamped at its end.
+            let t = m.seconds[i]
+            if t < start || t >= to+1000 { continue }
+            let now = t > from
+            if now { seconds += 1 } else { old += 1 }
+            for e in (if i == 0 { 0 } else { m.ends[i-1] })..m.ends[i] {
+                let id = m.who[e]/(FIELD*FIELD)
+                let j = at.lookup(id) ?? NONE
+                if j == NONE { j = r.apps.len(); at.insert(id,j); r.apps.push(Share { app: a.names[id].clone() }) }
+                let cpu = m.who[e]/FIELD%FIELD
+                if !now { r.apps[j].was10 += cpu; continue }
+                r.apps[j].cpu10 += cpu
+                r.apps[j].peak10 = std.num.max(r.apps[j].peak10,cpu)
+                r.apps[j].memory = std.num.max(r.apps[j].memory,m.who[e]%FIELD*1048576)
+                r.apps[j].network += m.net[e]
+            }
+        }
+    }
+    for k in 0..LANES { r.average[k] /= std.num.max(1,n); r.before[k] /= std.num.max(1,earlier) }
+    for x in mut r.apps { x.cpu10 /= std.num.max(1,seconds); x.was10 /= std.num.max(1,old) }
+    r.apps.sort_by { x,y => if x.cpu10 != y.cpu10 { y.cpu10.cmp(x.cpu10) } else { y.memory.cmp(x.memory) } }
+    r
+}
+/// The apps recorded for the second that holds `t`, as tasks so older moments draw like recent ones.
+priv fn apps_then(a: Archive,t: u64) -> Vec<Share> {
+    let out: Vec<Share> = []
+    for m in a.minutes {
+        if m.seconds.is_empty() { continue }
+        if m.seconds[m.seconds.len()-1] < t { continue }
+        for i in 0..m.seconds.len() {
+            if m.seconds[i] < t { continue }
+            for e in (if i == 0 { 0 } else { m.ends[i-1] })..m.ends[i] {
+                let cpu = m.who[e]/FIELD%FIELD
+                out.push(Share { app: a.names[m.who[e]/(FIELD*FIELD)].clone(), cpu10: cpu, peak10: cpu, memory: m.who[e]%FIELD*1048576, network: m.net[e] })
+            }
+            return out
+        }
+    }
+    out
+}
+/// The vitals nearest to `t`, and exactly when they were taken.
+priv fn vitals_then(a: Archive,t: u64) -> (u64,Vec<u64>) {
+    let best: (u64,Vec<u64>) = (0,[0,0,0,0,0])
+    let miss = NONE
+    for m in a.minutes {
+        if m.times[m.times.len()-1]+60000 < t || m.times[0] > t+60000 { continue }
+        for i in 0..m.times.len() {
+            let d = if m.times[i] > t { m.times[i]-t } else { t-m.times[i] }
+            if d < miss { miss = d; best = (m.times[i],m.vitals.slice(i*LANES,(i+1)*LANES)) }
+        }
+    }
+    best
+}

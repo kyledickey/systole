@@ -382,3 +382,29 @@ test "log lines lose what they repeat and keep the time" {
     assert brief("2026-12-27 11:18:00.677 UTC [30] LOG: checkpoint") == "11:18:00 [30] LOG: checkpoint"
     assert brief("plain text stays as it is") == "plain text stays as it is"
 }
+
+test "hours of history come back whole, thinned and attributed" {
+    let a = Archive { keep: 3 }
+    let s = State {}
+    for i in 0..1200 {
+        // The compiler wakes up for ten seconds in the last minute.
+        let busy = i >= 1040 && i < 1080
+        let f = Frame { elapsed_ns: 250000000, vitals: [if busy { 900 } else { 100 },500,0,i,0], tasks: [Task { pid: 1, start: 1, name: "cc", ticks: 0, rss: 2097152, cpu10: if busy { 4000 } else { 0 } },Task { pid: 2, start: 1, name: "web", ticks: 0, rss: 1048576, cpu10: 50, down: 1000 }] }
+        file_sample(mut a,s,f,1000000+i*250)
+    }
+    assert a.minutes.len() == 3
+    assert first_time(a) == 1000000+480*250
+    // Every sample is there when the window is small enough.
+    let raw = series(a,1290000,1290999,100)
+    assert raw.len() == 4*11 || raw.len() == 6*11
+    let wide = series(a,first_time(a),a.last,60)
+    assert wide.len() <= 70*11
+    let r = attribute(a,1260000,1270000)
+    assert r.apps[0].app == "cc" && r.apps[0].cpu10 > 3500 && r.apps[0].was10 == 0
+    assert r.average[0] > 850 && r.before[0] == 100
+    assert r.apps[1].network > 8000 && r.apps[1].network < 12000
+    assert vitals_then(a,1265000).1[0] == 900
+    assert apps_then(a,1265000).len() == 2
+    // A clock set back does not reorder anything.
+    assert file_sample(mut a,s,Frame {},5) == a.last
+}
