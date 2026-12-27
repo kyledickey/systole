@@ -1,0 +1,169 @@
+namespace systole
+
+@derive(std.Json)
+pub struct Task {
+    pub pid: u64
+    pub start: u64
+    pub name: str
+    pub rss: u64
+    pub ticks: u64
+    pub cpu10: u64 = 0
+    pub load10: u64 = 0
+    pub threads: u64 = 0
+    pub nice: i64 = 0
+    pub state: str = ""
+    pub parent: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Counter {
+    pub name: str
+    pub a: u64
+    pub b: u64
+    pub first: u64 = 0
+    pub second: u64 = 0
+    pub busy_ms: u64 = 0
+    pub busy10: u64 = 0
+}
+
+@derive(std.Json, Copy)
+pub struct Client {
+    pub pid: u64
+    pub bytes: u64
+}
+
+@derive(std.Json)
+pub struct Gpu {
+    pub name: str
+    pub busy10: u64 = 0
+    pub used: u64 = 0
+    pub total: u64 = 0
+    pub temp10: u64 = 0
+    pub watts10: u64 = 0
+    pub limit10: u64 = 0
+    pub mhz: u64 = 0
+    pub fan: u64 = 0
+    pub clients: Vec<Client> = []
+}
+
+@derive(std.Json)
+pub struct Mount {
+    pub path: str
+    pub device: str
+    pub kind: str
+    pub used: u64
+    pub total: u64
+}
+
+@derive(std.Json)
+pub struct Frame {
+    pub seq: u64 = 0
+    pub count: u64 = 0
+    pub uptime: u64 = 0
+    pub load: str = ""
+    pub running: u64 = 0
+    pub cached: u64 = 0
+    pub dirty: u64 = 0
+    pub shared: u64 = 0
+    pub vitals: Vec<u64> = []
+    pub modes: Vec<Counter> = []
+    pub gpus: Vec<Gpu> = []
+    pub mounts: Vec<Mount> = []
+    pub clocks: Vec<u64> = []
+    pub cpu_temp10: u64 = 0
+    pub slow_ns: u64 = 0
+    pub time_ns: u64 = 0
+    pub elapsed_ns: u64 = 0
+    pub cost_us: u64 = 0
+    pub total: u64 = 0
+    pub available: u64 = 0
+    pub swap: u64 = 0
+    pub swap_free: u64 = 0
+    pub cpu: Vec<Counter> = []
+    pub disks: Vec<Counter> = []
+    pub networks: Vec<Counter> = []
+    pub tasks: Vec<Task> = []
+    pub sensors: Vec<str> = []
+    pub sensor_ns: u64 = 0
+    pub monitor_pid: u64 = 0
+    pub groups: Vec<str> = []
+    pub sockets: Vec<str> = []
+    pub hz: u64 = 100
+    pub cores: u64 = 0
+}
+
+priv fn num(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+priv fn sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+priv fn rate(n: u64, d: u64, scale: u64) -> u64 {
+    if d == 0 { return 0 }
+    (n.to_f64() * scale.to_f64() / d.to_f64()).to_u64()
+}
+priv fn update(mut rows: Vec<Counter>, old: Vec<Counter>, ns: u64, cpu: bool) {
+    for r in mut rows {
+        for p in old {
+            if p.name != r.name { continue }
+            let a = sub(r.a, p.a)
+            let b = sub(r.b, p.b)
+            if cpu {
+                r.first = rate(a, a + b, 1000)
+            } else {
+                r.first = rate(a, ns, 1000000000)
+                r.second = rate(b, ns, 1000000000)
+                r.busy10 = std.num.min(1000, rate(sub(r.busy_ms, p.busy_ms), ns, 1000000000))
+            }
+            break
+        }
+    }
+}
+priv fn measure(mut f: Frame, prev: Frame) {
+    let ns = sub(f.time_ns, prev.time_ns)
+    f.elapsed_ns = ns
+    update(mut f.cpu, prev.cpu, ns, true)
+    update(mut f.modes, prev.modes, ns, true)
+    update(mut f.disks, prev.disks, ns, false)
+    update(mut f.networks, prev.networks, ns, false)
+    let index: Map<u64, u64> = Map.new()
+    for i in 0..prev.tasks.len() { index.insert(prev.tasks[i].pid, i) }
+    let settle = 750u64
+    let step = ns / 1000000
+    for t in mut f.tasks {
+        if index.lookup(t.pid) is .Some(i) {
+            let old = prev.tasks[i]
+            if old.start == t.start {
+                t.cpu10 = rate(sub(t.ticks, old.ticks), ns, 1000000000000 / f.hz)
+                t.load10 = if prev.elapsed_ns == 0 { t.cpu10 } else { (old.load10 * settle + t.cpu10 * step) / (settle + step) }
+            }
+        }
+    }
+    f.tasks.sort_by { a, b =>
+        if a.load10 != b.load10 { b.load10.cmp(a.load10) } else { b.rss.cmp(a.rss) }
+    }
+}
+
+/// Layered block devices and virtual interfaces repeat traffic their parents already count.
+priv fn layered(name: str) -> bool {
+    for k in ["dm-","md","zram","veth","br-","docker","tailscale","virbr","tun","wg"] { if name.starts_with(k) { return true } }
+    false
+}
+priv fn traffic(rows: Vec<Counter>, second: bool) -> u64 {
+    let v: u64 = 0
+    for r in rows { if !layered(r.name) { v += if second { r.second } else { r.first } } }
+    v
+}
+/// CPU, memory, GPU in tenths of a percent, then disk and network in bytes per second.
+priv fn vitals(f: Frame) -> Vec<u64> {
+    [
+        if f.cpu.is_empty() { 0 } else { f.cpu[0].first },
+        rate(sub(f.total, f.available), f.total, 1000),
+        if f.gpus.is_empty() { 0 } else { f.gpus[0].busy10 },
+        traffic(f.disks, false) + traffic(f.disks, true),
+        traffic(f.networks, false) + traffic(f.networks, true),
+    ]
+}
+/// Older frames keep every active process plus the 40 largest idle ones.
+priv fn thin(mut f: Frame) {
+    let n: u64 = 0
+    while n < f.tasks.len() && f.tasks[n].load10 > 0 { n += 1 }
+    // A fresh copy, because truncating would keep the room for every process in every retained frame.
+    f.tasks = f.tasks.slice(0, std.num.min(f.tasks.len(), n + 40))
+}
