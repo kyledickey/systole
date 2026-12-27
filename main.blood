@@ -1,0 +1,149 @@
+namespace systole
+
+priv const HELP: str = """
+Systole   /   local system monitor
+
+  systole                         interactive overview
+  systole snapshot                one JSON sample
+  systole stream [--count N]      newline-delimited JSON, redirect to record
+  systole replay FILE             inspect a recording
+  systole top [--limit N]         busiest processes
+  systole inspect PID             one process
+  systole diff BEFORE AFTER       process churn and RSS growth between snapshots
+  systole groups                  service and container memory
+  systole sockets                 TCP and UDP endpoints
+  systole doctor                  collector health and cost
+  systole schema                  units and conventions
+
+  --interval MS   250 by default, range 20..60000
+  --history N     480 samples by default, range 2..2400
+  --config FILE   load a preset
+  --no-mouse      disable mouse input
+"""
+priv fn opt(args: Vec<str>, k: str, fallback: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == k {
+            if i+1 < args.len() { return args[i+1].clone() }
+            return ""
+        }
+    }
+    fallback.clone()
+}
+priv fn retain(mut frames: Vec<Frame>, move f: Frame, cap: u64) {
+    if frames.len() >= cap { let _ = frames.try_remove(0) }
+    let n = frames.len()
+    if n > 0 {
+        f.seq = frames[n-1].seq+1
+        thin(mut frames[n-1])
+    }
+    if f.vitals.is_empty() { f.vitals = vitals(f) }
+    frames.push(move f)
+}
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+        let args = std.os.args()
+        let cmd = if args.is_empty() || args[0].starts_with("--") { "ui" } else { args[0].clone() }
+        if args.contains("--version") { std.sys.Stdio.write_out("systole 0.1.0-dev\n")?; return 0 }
+        let flags: Vec<str> = ["--help","--mouse","--no-mouse","--interval","--history","--config","--limit","--count"]
+        for arg in args {
+            if arg.starts_with("--") && !flags.contains(arg) { std.sys.Stdio.eprintln("Unknown flag. See systole --help"); return 2 }
+        }
+        let ms = num(opt(args,"--interval","250"))
+        let cap = num(opt(args,"--history","480"))
+        let limit = num(opt(args,"--limit","10"))
+        let count = num(opt(args,"--count","0"))
+        if args.contains("--help") || cmd == "help" || cmd == "-h" {
+            std.sys.Stdio.write_out("$HELP\n")?
+            return 0
+        }
+        if cmd == "diff" {
+            if args.len() != 3 { std.sys.Stdio.eprintln("Expected two snapshot paths"); return 2 }
+            let a = std.json.decode<Frame>(read(args[1])) ?? { std.sys.Stdio.eprintln("Invalid first snapshot"); return 2 }
+            let b = std.json.decode<Frame>(read(args[2])) ?? { std.sys.Stdio.eprintln("Invalid second snapshot"); return 2 }
+            std.sys.Stdio.write_out("${std.json.encode(changes(a,b))}\n")?
+            return 0
+        }
+        if args.contains("--count") && count == 0 { std.sys.Stdio.eprintln("Expected positive count"); return 2 }
+        if cmd == "schema" {
+            std.sys.Stdio.write_out("{\"cpu10\":\"tenths of a percent per logical core\",\"cpu.first\":\"tenths of a percent busy\",\"rss,total,available,swap,swap_free\":\"bytes\",\"disks.first,second\":\"read,write bytes/s\",\"networks.first,second\":\"rx,tx bytes/s\",\"time_ns\":\"monotonic nanoseconds\",\"start\":\"platform process birth identifier\"}\n")?
+            return 0
+        }
+        if ms < 20 || ms > 60000 || cap < 2 || cap > 2400 {
+            std.sys.Stdio.eprintln("Invalid interval or history size")
+            return 2
+        }
+        let period = ms * 1000000
+        if cmd == "ui" || cmd == "replay" {
+            let frames: Vec<Frame> = []
+            if cmd == "replay" {
+                if args.len() < 2 { return 2 }
+                if !replay_file(args[1],cap,mut frames)? {
+                    std.sys.Stdio.eprintln("Invalid or empty recording")
+                    return 2
+                }
+            }
+            return interactive(move frames, period, cap, args)
+        }
+        if cmd == "groups" || cmd == "sockets" {
+            let lines = if cmd == "groups" { groups() } else { sockets() }
+            std.sys.Stdio.write_out("${std.json.encode(lines)}\n")?
+            return 0
+        }
+        let commands: Vec<str> = ["snapshot","stream","top","inspect","doctor"]
+        if !commands.contains(cmd) {
+            std.sys.Stdio.eprintln(HELP)
+            return 2
+        }
+        let gpu = if cmd == "top" || cmd == "inspect" { 0 } else { open_gpu() }
+        let prev = collect()
+        let n: u64 = 0
+        loop {
+            let due = prev.time_ns + period
+            std.time.sleep(std.time.nanos(sub(due,std.perf.now_ns())))
+            let f = collect()
+            measure(mut f,prev)
+            if cmd != "top" && cmd != "inspect" { extras(mut f,prev,gpu) }
+            let result = ""
+            if cmd == "top" { result = std.json.encode(f.tasks.slice(0,std.num.min(limit,f.tasks.len()))) }
+            else if cmd == "inspect" {
+                if args.len() < 2 { return 2 }
+                for t in f.tasks { if t.pid == num(args[1]) { result = std.json.encode(t) } }
+                if result.is_empty() { std.sys.Stdio.eprintln("PID not visible"); return 1 }
+            } else if cmd == "doctor" { result = std.json.encode(health(f)) }
+            else { result = std.json.encode(f) }
+            result.push("\n")
+            std.sys.Stdio.write_out(result)?
+            n += 1
+            if cmd != "stream" || n == count { return 0 }
+            prev = move f
+        }
+    }
+}
+}
+
+priv fn replay_file(path: str,cap: u64,mut frames: Vec<Frame>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path,.Read)?
+    defer { let _ = try std.sys.Fs.close(move file) }
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_some(file,mut chunk)?
+        let start: u64 = 0
+        for i in 0..=n {
+            if i < n && chunk.view_of()[i] != 10 { continue }
+            line.push_bytes(chunk.view_of()[start..i])
+            if line.len() > 67108864 { return false }
+            if i == n && n > 0 { break }
+            if line.len() != 0 {
+                let text = line.to_str() ?? return false
+                let f = std.json.decode<Frame>(text) ?? return false
+                retain(mut frames,move f,cap)
+                line.clear()
+            }
+            start = i+1
+        }
+        if n == 0 { return !frames.is_empty() }
+    }
+}
