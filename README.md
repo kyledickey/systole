@@ -5,7 +5,8 @@ A fast, feature-rich system monitor, written in Blood.
 Systole reads like a bedside monitor. CPU, memory, GPU, disk and network each
 get one colour, one full-width waveform and one large number, all on the same
 time axis. Below them is the process list, with a details pane that follows
-whatever you select. It runs locally, including inside tmux or over SSH.
+whatever you select. It runs in a terminal, including inside tmux or over SSH, and
+`systole serve` opens the same readings as a live web page.
 
 The timeline is the point. Drag anywhere on the waveforms and the whole screen,
 process list included, goes back to that moment. The tallest CPU peak in view is
@@ -46,6 +47,9 @@ never rewritten.
 | Scroll over a waveform | Zoom the timeline |
 | ↑ ↓, page up and down, scroll, click | Select a process. The selection sticks as the list reorders |
 | home | Follow whatever is busiest again |
+| v, or click the tabs | Switch between Processes, Services and Network |
+| w, or click the verdict | Explain what is slowing the machine down |
+| r and x on a service | Restart or start it, stop it. Each asks first |
 | tab, 1–5, or click a vital | Details for CPU, memory, GPU, disk or network |
 | / | Filter by name, command, user or pid |
 | a, then enter on a row | Group processes by app, then list one app's processes |
@@ -82,27 +86,76 @@ a second. Mounts and slower sensors refresh every five seconds.
 ./systole --config example.conf
 ```
 
-## CLI and recordings
+## Web page
+
+`systole serve` opens a page in your browser, drawn by the same Blood code
+compiled to WebAssembly.
+
+- **Body map.** The heart is the processor and beats faster under load, with one
+  tick around it for each core. The lungs fill with memory, the head is the GPU,
+  the kidneys are disks and the arms are the network. Each app is a cell: size is
+  memory, colour is processor time. Blood moves with the real readings. Click
+  anything to open it.
+- **Deep timeline.** Six hours by default, zooming from all of it to single
+  samples. Click to go back to a moment. Drag across a stretch to see which apps
+  were responsible, compared with the same length just before.
+- **Apps, processes, services and network**, with search, logs and controls.
+
+Processes and connections are kept for two minutes. Before that, history holds the
+vitals at full resolution and the main apps once a second. All of it is in memory and
+ends with the command.
+
+Only this computer can connect, using the key in the printed link. To let others in:
 
 ```sh
-./systole snapshot > before.json
-./systole top --limit 8
-./systole inspect 1234
-./systole doctor
-./systole schema
-./systole groups
-./systole sockets
-./systole stream --interval 250 --count 120 > session.ndjson
-./systole replay session.ndjson
-./systole snapshot > after.json
-./systole diff before.json after.json
+systole serve --share lan                  # devices on your network
+systole serve --share tailscale --control  # over Tailscale, allowed to end things
 ```
 
-Stream emits one JSON object per line until interrupted or the count is
-reached. Replay loads the last history window, starting at its oldest sample.
-Raise --history up to 2400 to inspect longer recordings. Each line is limited
-to 64 MiB during replay. Use recordings from the same build. Recordings contain
-process names, PIDs and device data. Keep them private.
+Each device enters a pairing code from the terminal. A code works once, and five
+wrong tries replace it. Paired devices can only look unless you add `--control`.
+They do see process names, command lines and service logs. A LAN connection is
+plain HTTP, so use Tailscale on a network you do not trust.
+
+After changing `web/` or code the page uses, run `web/build.sh` and then build as
+usual. It repacks `web_assets.blood`. `web/build.sh --check` reports a stale one.
+
+## Command line
+
+Every command prints text for people and, with `--json`, the same facts for scripts.
+`systole help COMMAND` has the details.
+
+| Command | Result |
+| --- | --- |
+| status | The whole machine at a glance |
+| why | What is slowing it down, worst first. Exits 1 for something serious |
+| top, inspect | Busiest processes, everything about one |
+| services, logs | Containers and services with their own usage, recent log lines |
+| net, disks, gpu | Bandwidth by app and connections, space and activity, GPU load |
+| serve | The web page |
+| end, pause, resume, renice | Change a process |
+| start, stop, restart | Change a service or container |
+| run, runs | Measure a command, compare it with earlier runs |
+| record, replay, diff | Save samples, open them in the dashboard, compare two status files |
+| doctor, schema | What works on this machine, and the units used |
+
+```sh
+systole why
+systole top postgres --json
+systole run cargo build
+systole status --json > before.json
+systole diff before.json <(systole status --json)
+systole record session.ndjson --count 240
+systole replay session.ndjson
+```
+
+`run` keeps its last 200 results in `~/.local/state/systole/runs.ndjson`, readable
+only by you. Recordings contain process names and connection addresses, so keep
+them private.
+
+Traffic by app counts TCP and needs no extra permission. UDP, which carries most
+video calls and QUIC, appears only in the interface totals. Sockets of other users
+show no app, and connections inside a container's own network are not visible.
 
 Diff compares snapshots from the same running host by PID and birth identifier.
 It reports starts, exits and positive RSS changes. A process that starts and
@@ -120,10 +173,10 @@ Linux is the tested platform. CPU, memory, swap, process, block and network
 data come from procfs and sysfs. Hardware readings come from hwmon, battery,
 AMD DRM and NVIDIA NVML counters where available. Cgroup v2 discovery covers common system-level
 service and container locations. Socket data covers the current network
-namespace. Per-process traffic and AMD per-process GPU metrics are pending.
+namespace. AMD per-process GPU metrics are pending.
 
 macOS and Windows have experimental native CPU, memory and process collectors.
-Both passed LLVM IR generation only. Native linking and runtime validation,
+Both passed LLVM IR generation only. Services, traffic by app, waiting times and `run` need Linux or have not been tried there. Native linking and runtime validation,
 per-core charts, disk, network, and sensor support remain open on those systems.
 macOS available memory is estimated from free and inactive pages. Missing
 counters can appear as empty arrays or zero values. Run `systole doctor` before
