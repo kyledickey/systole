@@ -308,7 +308,7 @@ priv fn side_html(u: Ui,s: Scene,f: Frame,now: Frame) -> str {
             out.push(gauge_html("Memory",f.pressure[1],1000,percent(f.pressure[1]),"mem"))
             out.push(gauge_html("Disk",f.pressure[3],1000,percent(f.pressure[3]),"disk"))
             // Linux files a program resting in io_uring under waiting, which reads as a busy disk when nothing is wrong.
-            if f.pressure[3] >= 300 && !f.disks.any({ d => d.busy10 >= 200 }) { out.push("<p class='note'>The disks themselves are idle. Some program is keeping a request open while it waits for something to do, and Linux counts that as waiting.</p>") }
+            if f.pressure[3] >= 300 && !f.disks.any({ d => d.busy10 >= 200 }) { out.push("<p class='note'>The disks themselves are idle, so nothing is held up. This usually means a program keeps a request open while it waits for work, which Linux counts too.</p>") }
         }
         out.push("<h3>This machine</h3><dl>")
         if !u.chip.is_empty() { out.push(row("Processor",u.chip)) }
