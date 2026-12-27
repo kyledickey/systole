@@ -63,6 +63,8 @@ pub struct Open {
     pub facts: Vec<Fact> = []
     /// Processor use of the last two minutes, in tenths of a percent of one core.
     pub trace: Vec<u64> = []
+    /// Seconds the trace covers.
+    pub secs: u64 = 0
     pub buttons: Vec<str> = []
     pub members: Vec<Line> = []
     pub links: Vec<Link> = []
@@ -79,11 +81,13 @@ pub struct Scene {
     pub lines: Vec<Line> = []
     pub total: u64 = 0
     pub findings: Vec<Finding> = []
+    /// When the process behind each finding started, which together with its pid names it.
+    pub births: Vec<u64> = []
     pub condition: str = ""
     pub open: Open = Open {}
 }
 /// A change the page asks for.
-@derive(std.Json)
+@derive(std.Json, std.Eq)
 pub struct Order {
     pub what: str
     pub id: str

@@ -1,0 +1,585 @@
+namespace systole
+
+// The machine drawn as a body. The heart is the processor, the lungs fill with memory, the head is the GPU,
+// the kidneys are disks, the arms carry the network, and every app is a cell the blood has to reach.
+
+/// Drawing orders for the page's canvas: a code, then its numbers.
+priv const PEN_BEGIN: f32 = 1.0
+priv const PEN_MOVE: f32 = 2.0
+priv const PEN_LINE: f32 = 3.0
+priv const PEN_CURVE: f32 = 4.0
+priv const PEN_CLOSE: f32 = 5.0
+priv const PEN_STROKE: f32 = 6.0
+priv const PEN_FILL: f32 = 7.0
+priv const PEN_CIRCLE: f32 = 8.0
+priv const PEN_TEXT: f32 = 9.0
+priv const PEN_CLIP: f32 = 10.0
+priv const PEN_RESTORE: f32 = 11.0
+priv const PEN_GLOW: f32 = 12.0
+priv const PEN_ARC: f32 = 14.0
+priv const PEN_SHADE: f32 = 16.0
+
+priv struct Brush {
+    priv v: Vec<f32> = []
+    /// Turns drawing units into pixels.
+    priv x: f32 = 0.0
+    priv y: f32 = 0.0
+    priv k: f32 = 1.0
+    /// Mirrors around a vertical line, so one side of the body is described once.
+    priv flip: bool = false
+    priv axis: f32 = 0.0
+}
+priv fn px(b: Brush,x: f32) -> f32 { b.x+(if b.flip { b.axis*2.0-x } else { x })*b.k }
+priv fn py(b: Brush,y: f32) -> f32 { b.y+y*b.k }
+priv fn begin_path(mut b: Brush) { b.v.push(PEN_BEGIN) }
+priv fn move_to(mut b: Brush,x: f32,y: f32) { let a = px(b,x); let c = py(b,y); b.v.push(PEN_MOVE); b.v.push(a); b.v.push(c) }
+priv fn line_to(mut b: Brush,x: f32,y: f32) { let a = px(b,x); let c = py(b,y); b.v.push(PEN_LINE); b.v.push(a); b.v.push(c) }
+priv fn curve(mut b: Brush,x1: f32,y1: f32,x2: f32,y2: f32,x: f32,y: f32) {
+    let n = [px(b,x1),py(b,y1),px(b,x2),py(b,y2),px(b,x),py(b,y)]
+    b.v.push(PEN_CURVE)
+    for i in 0u64..6 { b.v.push(n[i]) }
+}
+priv fn close_path(mut b: Brush) { b.v.push(PEN_CLOSE) }
+priv fn ink_line(mut b: Brush,c: u64,alpha: f32,width: f32) { let w = width*b.k; b.v.push(PEN_STROKE); b.v.push(c.to_f32()); b.v.push(alpha); b.v.push(w) }
+priv fn ink_fill(mut b: Brush,c: u64,alpha: f32) { b.v.push(PEN_FILL); b.v.push(c.to_f32()); b.v.push(alpha) }
+/// Fades from one strength at `y0` to another at `y1`.
+priv fn ink_shade(mut b: Brush,c: u64,y0: f32,a0: f32,y1: f32,a1: f32) { let p = py(b,y0); let q = py(b,y1); b.v.push(PEN_SHADE); b.v.push(c.to_f32()); b.v.push(p); b.v.push(a0); b.v.push(q); b.v.push(a1) }
+priv fn circle(mut b: Brush,x: f32,y: f32,r: f32) { let a = px(b,x); let c = py(b,y); let s = r*b.k; b.v.push(PEN_CIRCLE); b.v.push(a); b.v.push(c); b.v.push(s) }
+priv fn glow(mut b: Brush,x: f32,y: f32,r: f32,c: u64,alpha: f32) { let a = px(b,x); let d = py(b,y); let s = r*b.k; b.v.push(PEN_GLOW); b.v.push(a); b.v.push(d); b.v.push(s); b.v.push(c.to_f32()); b.v.push(alpha) }
+priv fn arc(mut b: Brush,x: f32,y: f32,r: f32,from: f32,to: f32) { let a = px(b,x); let c = py(b,y); let s = r*b.k; b.v.push(PEN_ARC); b.v.push(a); b.v.push(c); b.v.push(s); b.v.push(from); b.v.push(to) }
+
+/// The picture's numbers, eased from one sample to the next.
+priv const M_CPU: u64 = 0
+priv const M_MEM: u64 = 1
+priv const M_GPU: u64 = 2
+priv const M_VRAM: u64 = 3
+priv const M_DOWN: u64 = 4
+priv const M_UP: u64 = 5
+priv const M_CORES: u64 = 6
+priv const M_DISKS: u64 = 7
+priv const M_CELLS: u64 = 8
+priv const M_HASGPU: u64 = 9
+priv const M_CORE: u64 = 16
+priv const M_DISK: u64 = 80
+priv const M_CELL: u64 = 92
+priv const M_SIZE: u64 = 140
+/// Distance each stream has travelled. The first is the heartbeat.
+priv const P_BEAT: u64 = 0
+priv const P_HEAD: u64 = 1
+priv const P_DOWN: u64 = 2
+priv const P_UP: u64 = 3
+priv const P_TRUNK: u64 = 4
+priv const P_DISK: u64 = 5
+priv const P_CELL: u64 = 13
+priv const P_SIZE: u64 = 32
+
+/// Traffic spans nine orders of magnitude, so it is shown by its logarithm: 0 is idle, 1 is a gigabyte a second.
+priv fn flow(bytes: u64) -> f32 {
+    if bytes < 200 { return 0.0 }
+    std.f32.clamp((std.f64.ln(1.0+bytes.to_f64()/20000.0)/std.f64.ln(50001.0)).to_f32(),0.04,1.0)
+}
+priv fn share(v: u64,top: u64) -> f32 { if top == 0 { 0.0 } else { std.f32.clamp((v.to_f64()/top.to_f64()).to_f32(),0.0,1.0) } }
+
+/// `now` says which parts this machine has, which older moments do not record.
+priv fn body_model(u: Ui,s: Scene,f: Frame,now: Frame,mut m: [f32]) {
+    for i in 0..M_SIZE { m[i] = 0.0 }
+    m[M_CPU] = share(metric(f,0),1000)
+    m[M_MEM] = share(metric(f,1),1000)
+    m[M_GPU] = share(metric(f,2),1000)
+    if !f.gpus.is_empty() { m[M_VRAM] = share(f.gpus[0].used,f.gpus[0].total) }
+    m[M_HASGPU] = if f.gpus.is_empty() && now.gpus.is_empty() { 0.0 } else { 1.0 }
+    let down: u64 = 0
+    let up: u64 = 0
+    for n in f.networks { if !layered(n.name) { down += n.first; up += n.second } }
+    // Older moments keep only the sum of both directions.
+    if f.networks.is_empty() { down = metric(f,4)/2; up = down }
+    m[M_DOWN] = flow(down)
+    m[M_UP] = flow(up)
+    let n = sub(f.cpu.len(),1)
+    let shown = std.num.min(n,48)
+    m[M_CORES] = shown.to_f32()
+    for i in 0..shown {
+        // More threads than ticks share a tick, which then shows the busiest of them.
+        let top: u64 = 0
+        for j in i*n/shown..std.num.max(i*n/shown+1,(i+1)*n/shown) { top = std.num.max(top,f.cpu[j+1].first) }
+        m[M_CORE+i] = share(top,1000)
+    }
+    let d: u64 = 0
+    for x in f.disks {
+        if layered(x.name) || d >= 4 { continue }
+        m[M_DISK+d*3] = flow(x.first)
+        m[M_DISK+d*3+1] = flow(x.second)
+        m[M_DISK+d*3+2] = share(x.busy10,1000)
+        d += 1
+    }
+    if f.disks.is_empty() {
+        for x in now.disks { if !layered(x.name) && d < 4 { d += 1 } }
+        d = std.num.max(1,d)
+        for i in 0..d { m[M_DISK+i*3] = flow(metric(f,3)/2/d); m[M_DISK+i*3+1] = m[M_DISK+i*3] }
+    }
+    m[M_DISKS] = d.to_f32()
+    m[M_CELLS] = u.slots.len().to_f32()
+    for i in 0..std.num.min(12,u.slots.len()) {
+        for c in s.cells {
+            if c.name != u.slots[i] { continue }
+            m[M_CELL+i*4] = std.f32.sqrt(share(c.cpu10,std.num.max(1,f.cores)*500))
+            m[M_CELL+i*4+1] = std.f32.sqrt(share(c.memory,std.num.max(1,f.total/4)))
+            m[M_CELL+i*4+2] = flow(c.down+c.up)
+            m[M_CELL+i*4+3] = if u.open == "app:${c.name}" { 1.0 } else { 0.0 }
+        }
+    }
+}
+/// Moves the picture towards the newest numbers and the blood along its vessels.
+priv fn body_ease(mut now: [f32],goal: [f32],mut phase: [f32],dt: f32) {
+    let k = 1.0-std.f32.exp(-dt*5.0)
+    for i in 0..M_SIZE { if i == M_CORES || i == M_DISKS || i == M_CELLS || i == M_HASGPU { now[i] = goal[i] } else { now[i] += (goal[i]-now[i])*k } }
+    // From 50 beats a minute at rest to 170 flat out.
+    phase[P_BEAT] += dt*(50.0+120.0*now[M_CPU])/60.0
+    if phase[P_BEAT] > 1000.0 { phase[P_BEAT] -= 1000.0 }
+    let push = 0.75+pulse_at(phase[P_BEAT])*0.9
+    run_on(mut phase,P_HEAD,dt,now[M_GPU],push)
+    run_on(mut phase,P_DOWN,dt,now[M_DOWN],1.0)
+    run_on(mut phase,P_UP,dt,now[M_UP],push)
+    run_on(mut phase,P_TRUNK,dt,now[M_CPU],push)
+    for i in 0u64..4 { run_on(mut phase,P_DISK+i*2,dt,now[M_DISK+i*3],1.0); run_on(mut phase,P_DISK+i*2+1,dt,now[M_DISK+i*3+1],push) }
+    for i in 0u64..12 { run_on(mut phase,P_CELL+i,dt,now[M_CELL+i*4],push) }
+}
+priv const GAP: f32 = 22.0
+priv fn run_on(mut phase: [f32],i: u64,dt: f32,amount: f32,push: f32) {
+    phase[i] += dt*(10.0+150.0*amount)*push
+    while phase[i] >= GAP*64.0 { phase[i] -= GAP*64.0 }
+}
+/// A strong beat and the softer one that follows it.
+priv fn pulse_at(p: f32) -> f32 {
+    let t = p-std.f32.floor(p)
+    let a = (t-0.12)/0.06
+    let b = (t-0.34)/0.07
+    std.f32.exp(-a*a)+0.45*std.f32.exp(-b*b)
+}
+
+/// Where everything sits, in drawing units. A phone gets the body alone with its labels in a list below.
+@derive(Copy)
+priv struct Plate {
+    priv narrow: bool
+    priv w: f32
+    priv cx: f32
+    priv k: f32
+    priv x: f32
+    priv y: f32
+}
+priv fn plate(w: f32,h: f32) -> Plate {
+    let narrow = w < 620.0
+    let dw: f32 = if narrow { 460.0 } else { 1000.0 }
+    let dh: f32 = 640.0
+    let k = std.f32.min(w/dw,h/dh)
+    // A wide space spreads the cells and labels out instead of leaving the sides empty.
+    let wide = if narrow { dw } else { std.f32.clamp(w/k,dw,1500.0) }
+    Plate { narrow, w: wide, cx: wide/2.0, k, x: (w-wide*k)/2.0, y: (h-dh*k)/2.0 }
+}
+priv fn cell_place(p: Plate,i: u64,n: u64) -> (f32,f32) {
+    let edge: f32 = if p.narrow { 46.0 } else { 62.0 }
+    let t = (i.to_f32()+0.5)/std.num.max(1,n).to_f32()
+    let d = (t-0.5)*2.0
+    (edge+(p.w-edge*2.0)*(if n <= 1 { 0.5 } else { i.to_f32()/(n-1).to_f32() }),548.0-d*d*26.0)
+}
+priv fn cell_size(v: f32) -> f32 { 9.0+20.0*v }
+priv fn disk_place(p: Plate,i: u64,n: u64) -> (f32,f32,bool) {
+    let left = i%2 == 0
+    let y: f32 = if n > 2 && i >= 2 { 432.0 } else if n > 2 { 392.0 } else { 408.0 }
+    (p.cx+(if left { -46.0 } else { 46.0 }),y,left)
+}
+
+/// One stretch of vessel, as four points.
+@derive(Copy)
+priv struct Bend {
+    priv x0: f32
+    priv y0: f32
+    priv x1: f32
+    priv y1: f32
+    priv x2: f32
+    priv y2: f32
+    priv x3: f32
+    priv y3: f32
+}
+priv fn along(b: Bend,t: f32) -> (f32,f32) {
+    let s = 1.0-t
+    let a = s*s*s
+    let c = 3.0*s*s*t
+    let d = 3.0*s*t*t
+    let e = t*t*t
+    (a*b.x0+c*b.x1+d*b.x2+e*b.x3,a*b.y0+c*b.y1+d*b.y2+e*b.y3)
+}
+priv fn length_of(b: Bend) -> f32 {
+    let sum: f32 = 0.0
+    let (x,y) = (b.x0,b.y0)
+    for i in 1u64..=8 { let (a,c) = along(b,i.to_f32()/8.0); sum += std.f32.sqrt((a-x)*(a-x)+(c-y)*(c-y)); x = a; y = c }
+    sum
+}
+/// The wall of a vessel, then the blood inside it.
+priv fn vessel(mut b: Brush,bends: Vec<Bend>,width: f32,amount: f32,color: u64,p: Ink) {
+    begin_path(mut b)
+    for i in 0..bends.len() {
+        let s = bends[i]
+        if i == 0 { move_to(mut b,s.x0,s.y0) }
+        curve(mut b,s.x1,s.y1,s.x2,s.y2,s.x3,s.y3)
+    }
+    ink_line(mut b,mix(p.bg,p.line,70),1.0,width+3.0)
+    ink_line(mut b,mix(p.bg,color,16),1.0,width+1.0)
+    if amount > 0.0 { ink_line(mut b,color,0.18+0.42*amount,width*(0.5+0.5*amount)) }
+}
+/// `back` sends the blood from the end to the start.
+priv fn blood(mut b: Brush,bends: Vec<Bend>,phase: f32,amount: f32,size: f32,color: u64,back: bool,shift: f32) {
+    if amount <= 0.004 { return }
+    let whole: f32 = 0.0
+    let sizes: Vec<f32> = []
+    for s in bends { let n = length_of(s); sizes.push(n); whole += n }
+    let strength = std.f32.min(1.0,0.35+amount*0.9)
+    let at = phase-std.f32.floor(phase/GAP)*GAP
+    begin_path(mut b)
+    while at < whole {
+        let d = if back { whole-at } else { at }
+        let i: u64 = 0
+        while i+1 < sizes.len() && d > sizes[i] { d -= sizes[i]; i += 1 }
+        let t = std.f32.clamp(d/std.f32.max(1.0,sizes[i]),0.0,1.0)
+        let (x,y) = along(bends[i],t)
+        // Cells fade in and out at the ends by size instead of popping.
+        let edge = std.f32.min(1.0,std.f32.min(at,whole-at)/14.0)
+        circle(mut b,x+shift,y+shift*0.3,size*(0.45+0.55*edge)*edge)
+        at += GAP
+    }
+    ink_fill(mut b,color,strength)
+}
+
+priv fn half_outline(mut b: Brush,cx: f32,first: bool) {
+    if first { move_to(mut b,cx,12.0) }
+    // Head, neck, shoulder, the arm out to the hand and back, then the waist and hip.
+    curve(mut b,cx+34.0,12.0,cx+50.0,38.0,cx+48.0,74.0)
+    curve(mut b,cx+47.0,104.0,cx+34.0,124.0,cx+25.0,134.0)
+    curve(mut b,cx+24.0,150.0,cx+27.0,160.0,cx+50.0,170.0)
+    curve(mut b,cx+88.0,182.0,cx+128.0,182.0,cx+150.0,212.0)
+    curve(mut b,cx+180.0,252.0,cx+222.0,300.0,cx+262.0,346.0)
+    curve(mut b,cx+270.0,356.0,cx+258.0,368.0,cx+246.0,360.0)
+    curve(mut b,cx+204.0,330.0,cx+150.0,292.0,cx+117.0,262.0)
+    curve(mut b,cx+108.0,304.0,cx+88.0,336.0,cx+86.0,374.0)
+    curve(mut b,cx+85.0,410.0,cx+104.0,432.0,cx+110.0,476.0)
+}
+priv fn lung(mut b: Brush,cx: f32,grow: f32) {
+    begin_path(mut b)
+    let g = grow
+    move_to(mut b,cx-28.0,204.0)
+    curve(mut b,cx-46.0,192.0,cx-72.0-g,206.0,cx-86.0-g,246.0)
+    curve(mut b,cx-98.0-g,282.0,cx-98.0-g,316.0,cx-90.0-g,338.0+g)
+    curve(mut b,cx-84.0,350.0+g,cx-58.0,338.0+g,cx-40.0,330.0+g)
+    curve(mut b,cx-26.0,324.0,cx-24.0,300.0,cx-26.0,278.0)
+    curve(mut b,cx-28.0,250.0,cx-16.0,222.0,cx-28.0,204.0)
+    close_path(mut b)
+}
+priv fn kidney(mut b: Brush,x: f32,y: f32) {
+    begin_path(mut b)
+    move_to(mut b,x-4.0,y-22.0)
+    curve(mut b,x-26.0,y-24.0,x-28.0,y+22.0,x-4.0,y+22.0)
+    curve(mut b,x+12.0,y+22.0,x+12.0,y+6.0,x+4.0,y+1.0)
+    curve(mut b,x+12.0,y-6.0,x+12.0,y-22.0,x-4.0,y-22.0)
+    close_path(mut b)
+}
+priv fn heart_shape(mut b: Brush,x: f32,y: f32,s: f32) {
+    begin_path(mut b)
+    move_to(mut b,x,y-12.0*s)
+    curve(mut b,x+6.0*s,y-27.0*s,x+31.0*s,y-26.0*s,x+31.0*s,y-4.0*s)
+    curve(mut b,x+31.0*s,y+14.0*s,x+12.0*s,y+22.0*s,x+3.0*s,y+34.0*s)
+    curve(mut b,x-8.0*s,y+22.0*s,x-29.0*s,y+13.0*s,x-29.0*s,y-5.0*s)
+    curve(mut b,x-29.0*s,y-26.0*s,x-6.0*s,y-27.0*s,x,y-12.0*s)
+    close_path(mut b)
+}
+
+/// Draws the whole body for one instant. `hover` is what the pointer is on, as body_hit counts.
+priv fn body_draw(m: [f32],phase: [f32],w: f32,h: f32,theme: u64,hover: u64,clock: f32) -> Vec<f32> {
+    let p = shades(theme)
+    let at = plate(w,h)
+    let cx = at.cx
+    let b = Brush { x: at.x, y: at.y, k: at.k, axis: cx }
+    let beat = pulse_at(phase[P_BEAT])
+    let hx = cx+6.0
+    let hy: f32 = 286.0
+    let soft = mix(p.bg,p.fg,34)
+    let faint = mix(p.bg,p.fg,20)
+
+    glow(mut b,cx,290.0,330.0,p.cpu,0.05+0.05*m[M_CPU]+0.015*beat)
+    // The body itself.
+    begin_path(mut b)
+    half_outline(mut b,cx,true)
+    ink_line(mut b,soft,0.9,1.4)
+    b.flip = true
+    begin_path(mut b)
+    half_outline(mut b,cx,true)
+    ink_line(mut b,soft,0.9,1.4)
+    b.flip = false
+    begin_path(mut b)
+    half_outline(mut b,cx,true)
+    line_to(mut b,cx,476.0)
+    close_path(mut b)
+    ink_shade(mut b,p.raise,0.0,0.85,470.0,0.0)
+    b.flip = true
+    begin_path(mut b)
+    half_outline(mut b,cx,true)
+    line_to(mut b,cx,476.0)
+    close_path(mut b)
+    ink_shade(mut b,p.raise,0.0,0.85,470.0,0.0)
+    b.flip = false
+    // Collarbones and the lowest ribs, just enough to read as a chest.
+    for side in [false,true] {
+        b.flip = side
+        begin_path(mut b)
+        move_to(mut b,cx+10.0,184.0)
+        curve(mut b,cx+44.0,178.0,cx+84.0,192.0,cx+122.0,196.0)
+        move_to(mut b,cx+20.0,350.0)
+        curve(mut b,cx+44.0,352.0,cx+72.0,366.0,cx+86.0,384.0)
+        ink_line(mut b,faint,0.8,1.0)
+    }
+    b.flip = false
+
+    // Vessels, back to front.
+    let n = m[M_CELLS].to_u64()
+    let root: f32 = 452.0
+    let trunk: Vec<Bend> = [Bend { x0: hx+4.0, y0: hy-20.0, x1: hx+10.0, y1: hy-74.0, x2: hx-30.0, y2: hy-78.0, x3: hx-22.0, y3: hy-30.0 },Bend { x0: hx-22.0, y0: hy-30.0, x1: cx-14.0, y1: 330.0, x2: cx, y2: 380.0, x3: cx, y3: root }]
+    let head: Vec<Bend> = [Bend { x0: hx+4.0, y0: hy-22.0, x1: cx+16.0, y1: 220.0, x2: cx+2.0, y2: 170.0, x3: cx, y3: 104.0 }]
+    let into: Vec<Bend> = [Bend { x0: cx-250.0, y0: 352.0, x1: cx-190.0, y1: 296.0, x2: cx-140.0, y2: 226.0, x3: cx-86.0, y3: 208.0 },Bend { x0: cx-86.0, y0: 208.0, x1: cx-46.0, y1: 196.0, x2: cx-20.0, y2: 226.0, x3: hx-12.0, y3: hy-24.0 }]
+    let away: Vec<Bend> = [Bend { x0: hx+10.0, y0: hy-24.0, x1: cx+22.0, y1: 222.0, x2: cx+48.0, y2: 196.0, x3: cx+86.0, y3: 208.0 },Bend { x0: cx+86.0, y0: 208.0, x1: cx+140.0, y1: 226.0, x2: cx+190.0, y2: 296.0, x3: cx+250.0, y3: 352.0 }]
+    for i in 0..n {
+        let (x,y) = cell_place(at,i,n)
+        let a = m[M_CELL+i*4]
+        let r = cell_size(m[M_CELL+i*4+1])
+        let limb: Vec<Bend> = [Bend { x0: cx, y0: root, x1: cx+(x-cx)*0.10, y1: 512.0, x2: x-(x-cx)*0.10, y2: 470.0, x3: x, y3: y-r }]
+        vessel(mut b,limb,1.0+5.0*a,a,p.cpu,p)
+        blood(mut b,limb,phase[P_CELL+i],a,1.5+1.6*a,mix(p.cpu,p.fg,35),false,0.0)
+    }
+    if m[M_HASGPU] > 0.0 { vessel(mut b,head,2.0+4.0*m[M_GPU],m[M_GPU],p.gpu,p); blood(mut b,head,phase[P_HEAD],m[M_GPU],1.6+1.6*m[M_GPU],mix(p.gpu,p.fg,35),false,0.0) }
+    vessel(mut b,into,2.0+6.0*m[M_DOWN],m[M_DOWN],p.net,p)
+    blood(mut b,into,phase[P_DOWN],m[M_DOWN],1.7+2.2*m[M_DOWN],mix(p.net,p.fg,35),false,0.0)
+    vessel(mut b,away,2.0+6.0*m[M_UP],m[M_UP],p.net,p)
+    blood(mut b,away,phase[P_UP],m[M_UP],1.7+2.2*m[M_UP],mix(p.net,p.fg,35),false,0.0)
+
+    // Lungs: a level that rises with memory use, and a slow breath.
+    let breath = std.f32.sin(clock*1.3)*1.6
+    for side in [false,true] {
+        b.flip = side
+        lung(mut b,cx,breath)
+        ink_fill(mut b,p.bg,0.55)
+        ink_fill(mut b,p.mem,if hover == 2 { 0.14 } else { 0.06 })
+        b.v.push(PEN_CLIP)
+        let top = 344.0-(344.0-198.0)*m[M_MEM]
+        begin_path(mut b)
+        move_to(mut b,cx-110.0,360.0)
+        line_to(mut b,cx-110.0,top)
+        let sway = std.f32.sin(clock*1.7)*2.5
+        curve(mut b,cx-82.0,top-3.0-sway,cx-50.0,top+3.0+sway,cx-10.0,top)
+        line_to(mut b,cx-10.0,360.0)
+        close_path(mut b)
+        ink_shade(mut b,p.mem,top,0.62,350.0,0.24)
+        b.v.push(PEN_RESTORE)
+        lung(mut b,cx,breath)
+        ink_line(mut b,p.mem,if hover == 2 { 1.0 } else { 0.75 },1.5)
+        // Airways.
+        begin_path(mut b)
+        move_to(mut b,cx-4.0,196.0)
+        curve(mut b,cx-14.0,220.0,cx-34.0,222.0,cx-52.0,250.0)
+        move_to(mut b,cx-38.0,232.0)
+        curve(mut b,cx-44.0,256.0,cx-46.0,280.0,cx-58.0,300.0)
+        ink_line(mut b,p.mem,0.4,1.2)
+    }
+    b.flip = false
+    begin_path(mut b)
+    move_to(mut b,cx,140.0)
+    line_to(mut b,cx,196.0)
+    ink_line(mut b,p.mem,0.3,3.0)
+
+    vessel(mut b,trunk,3.0+6.0*m[M_CPU],0.25+0.75*m[M_CPU],p.cpu,p)
+    blood(mut b,trunk,phase[P_TRUNK],std.f32.max(0.05,m[M_CPU]),2.0+2.0*m[M_CPU],mix(p.cpu,p.fg,35),false,0.0)
+
+    // Kidneys: one for each disk.
+    let d = m[M_DISKS].to_u64()
+    for i in 0..d {
+        let (x,y,left) = disk_place(at,i,d)
+        let r = m[M_DISK+i*3]
+        let o = m[M_DISK+i*3+1]
+        let busy = m[M_DISK+i*3+2]
+        let feed: Vec<Bend> = [Bend { x0: cx, y0: y-30.0, x1: cx+(x-cx)*0.3, y1: y-26.0, x2: cx+(x-cx)*0.5, y2: y-2.0, x3: cx+(x-cx)*0.8, y3: y }]
+        vessel(mut b,feed,2.0+3.0*std.f32.max(r,o),std.f32.max(r,o),p.disk,p)
+        blood(mut b,feed,phase[P_DISK+i*2],r,1.5+1.5*r,mix(p.disk,p.fg,40),true,-1.6)
+        blood(mut b,feed,phase[P_DISK+i*2+1],o,1.5+1.5*o,mix(p.disk,p.fg,10),false,1.6)
+        if busy > 0.02 { glow(mut b,x,y,44.0,p.disk,0.30*busy) }
+        b.flip = !left
+        kidney(mut b,if left { x } else { cx*2.0-x },y)
+        ink_fill(mut b,p.bg,0.8)
+        ink_fill(mut b,p.disk,(if hover == 4 { 0.22 } else { 0.10 })+0.5*busy)
+        ink_line(mut b,p.disk,if hover == 4 { 1.0 } else { 0.8 },1.5)
+        b.flip = false
+    }
+
+    // Brain: two halves with folds. Video memory fills it from below.
+    if m[M_GPU] > 0.01 { glow(mut b,cx,66.0,70.0,p.gpu,0.34*m[M_GPU]) }
+    let has = m[M_HASGPU]
+    let brain = if has > 0.0 { p.gpu } else { faint }
+    for side in [false,true] {
+        b.flip = side
+        begin_path(mut b)
+        move_to(mut b,cx+1.5,34.0)
+        curve(mut b,cx+18.0,26.0,cx+38.0,40.0,cx+36.0,60.0)
+        curve(mut b,cx+42.0,74.0,cx+34.0,92.0,cx+20.0,92.0)
+        curve(mut b,cx+14.0,98.0,cx+4.0,98.0,cx+1.5,92.0)
+        close_path(mut b)
+        ink_fill(mut b,p.bg,0.7)
+        ink_fill(mut b,brain,(if hover == 3 { 0.16 } else { 0.07 })+0.35*m[M_GPU])
+        b.v.push(PEN_CLIP)
+        begin_path(mut b)
+        let top = 98.0-68.0*m[M_VRAM]
+        move_to(mut b,cx,100.0)
+        line_to(mut b,cx,top)
+        line_to(mut b,cx+44.0,top)
+        line_to(mut b,cx+44.0,100.0)
+        close_path(mut b)
+        ink_fill(mut b,brain,0.22)
+        b.v.push(PEN_RESTORE)
+        begin_path(mut b)
+        move_to(mut b,cx+1.5,34.0)
+        curve(mut b,cx+18.0,26.0,cx+38.0,40.0,cx+36.0,60.0)
+        curve(mut b,cx+42.0,74.0,cx+34.0,92.0,cx+20.0,92.0)
+        curve(mut b,cx+14.0,98.0,cx+4.0,98.0,cx+1.5,92.0)
+        close_path(mut b)
+        ink_line(mut b,brain,if hover == 3 { 1.0 } else { 0.8 },1.5)
+        begin_path(mut b)
+        move_to(mut b,cx+9.0,44.0)
+        curve(mut b,cx+20.0,42.0,cx+14.0,56.0,cx+26.0,54.0)
+        move_to(mut b,cx+6.0,60.0)
+        curve(mut b,cx+16.0,58.0,cx+16.0,72.0,cx+30.0,68.0)
+        move_to(mut b,cx+8.0,80.0)
+        curve(mut b,cx+14.0,74.0,cx+20.0,86.0,cx+27.0,79.0)
+        ink_line(mut b,brain,0.45,1.2)
+    }
+    b.flip = false
+
+    // Heart, inside a ring with one tick for each core.
+    let size: f32 = 1.0+0.075*beat+0.05*m[M_CPU]
+    glow(mut b,hx,hy,76.0+22.0*beat,p.cpu,0.20+0.22*m[M_CPU]+0.14*beat)
+    begin_path(mut b)
+    circle(mut b,hx,hy+2.0,45.0)
+    ink_fill(mut b,p.bg,0.66)
+    let cores = m[M_CORES].to_u64()
+    for i in 0..cores {
+        let v = m[M_CORE+i]
+        let one = 6.2831853/cores.to_f32()
+        let from = -1.5707963+one*i.to_f32()+one*0.14
+        begin_path(mut b)
+        arc(mut b,hx,hy+2.0,49.0,from,from+one*0.72)
+        ink_line(mut b,mix(p.line,p.dim,25),0.9,5.0)
+        if v > 0.01 { begin_path(mut b); arc(mut b,hx,hy+2.0,49.0+2.5*v,from,from+one*0.72); ink_line(mut b,mix(p.cpu,p.fg,(v*30.0).to_u64()),0.25+0.75*v,5.0+5.0*v) }
+    }
+    heart_shape(mut b,hx,hy,size)
+    ink_fill(mut b,mix(p.bg,p.cpu,62),1.0)
+    ink_shade(mut b,p.cpu,hy-26.0,1.0,hy+34.0,0.35)
+    ink_line(mut b,mix(p.cpu,p.fg,if hover == 1 { 70 } else { 30 }),1.0,1.6)
+    begin_path(mut b)
+    move_to(mut b,hx-20.0*size,hy-8.0*size)
+    curve(mut b,hx-20.0*size,hy-16.0*size,hx-14.0*size,hy-18.0*size,hx-9.0*size,hy-17.0*size)
+    ink_line(mut b,if p.bg/65536 > 128 { p.bg } else { p.fg },0.55,2.0)
+
+    // Cells: size is memory, colour and light are processor time.
+    for i in 0..n {
+        let (x,y) = cell_place(at,i,n)
+        let a = m[M_CELL+i*4]
+        let r = cell_size(m[M_CELL+i*4+1])*(1.0+0.05*beat*a)
+        let on = m[M_CELL+i*4+3] > 0.5 || hover == 10+i
+        if a > 0.03 { glow(mut b,x,y,r*2.3,p.cpu,0.42*a) }
+        let c = mix(mix(p.line,p.dim,30),p.cpu,(20.0+80.0*std.f32.min(1.0,a*1.5)).to_u64())
+        begin_path(mut b)
+        circle(mut b,x,y,r)
+        ink_fill(mut b,p.bg,1.0)
+        ink_fill(mut b,c,0.55+0.35*a)
+        // The dent in a red blood cell.
+        begin_path(mut b)
+        circle(mut b,x,y,r*0.52)
+        ink_fill(mut b,mix(p.bg,c,40),0.8)
+        begin_path(mut b)
+        circle(mut b,x,y,r)
+        ink_line(mut b,if on { p.fg } else { mix(c,p.fg,25) },1.0,if on { 2.2 } else { 1.2 })
+    }
+    if !at.narrow {
+        for t in leaders(at) {
+            begin_path(mut b)
+            move_to(mut b,t.0,t.1)
+            line_to(mut b,t.2,t.1)
+            line_to(mut b,t.3,t.4)
+            ink_line(mut b,soft,0.8,1.0)
+            begin_path(mut b)
+            circle(mut b,t.3,t.4,2.2)
+            ink_fill(mut b,mix(p.dim,p.fg,40),1.0)
+        }
+    }
+    b.v
+}
+/// Lines from each label to its organ: label edge, elbow, and the point they touch.
+priv fn leaders(p: Plate) -> Vec<(f32,f32,f32,f32,f32)> {
+    let c = p.cx
+    [(c-236.0,62.0,c-90.0,c-38.0,66.0),(c+236.0,122.0,c+130.0,c+52.0,264.0),(c-236.0,186.0,c-168.0,c-88.0,262.0),(c+236.0,446.0,c+150.0,c+66.0,412.0)]
+}
+
+priv fn within(x: f32,y: f32,a: f32,b: f32,r: f32) -> bool { (x-a)*(x-a)+(y-b)*(y-b) < r*r }
+/// 1 heart, 2 lungs, 3 brain, 4 kidneys, 5 arms, 10 and up are cells. 0 is empty space.
+priv fn body_hit(m: [f32],w: f32,h: f32,mx: f32,my: f32) -> u64 {
+    let p = plate(w,h)
+    let x = (mx-p.x)/p.k
+    let y = (my-p.y)/p.k
+    let n = m[M_CELLS].to_u64()
+    for i in 0..n { let (a,b) = cell_place(p,i,n); if within(x,y,a,b,std.f32.max(22.0,cell_size(m[M_CELL+i*4+1])+6.0)) { return 10+i } }
+    if within(x,y,p.cx+6.0,288.0,58.0) { return 1 }
+    if within(x,y,p.cx,66.0,52.0) { return 3 }
+    if std.f32.abs(x-p.cx) < 108.0 && y > 196.0 && y < 352.0 { return 2 }
+    if std.f32.abs(x-p.cx) < 84.0 && y > 370.0 && y < 462.0 { return 4 }
+    let reach = std.f32.abs(x-p.cx)
+    if reach >= 108.0 && reach < 275.0 && std.f32.abs(y-(200.0+(reach-100.0)*0.98)) < 34.0 { return 5 }
+    0
+}
+priv fn organ_name(i: u64) -> str { match i { 1 => "organ:cpu", 2 => "organ:mem", 3 => "organ:gpu", 4 => "organ:disk", 5 => "organ:net", _ => "" } }
+
+/// Labels are real buttons over the drawing, so they can be read aloud, selected and tabbed to.
+priv fn labels_html(u: Ui,s: Scene,f: Frame) -> str {
+    let p = plate(u.w.to_f32(),u.h.to_f32())
+    let out = ""
+    let fast: u64 = 0
+    for c in f.clocks { fast = std.num.max(fast,c) }
+    let heat = ""
+    if fast > 0 { heat = "${fast/1000}.${fast%1000/100} GHz" }
+    if f.cpu_temp10 > 0 { heat = if heat.is_empty() { "${f.cpu_temp10/10}°C" } else { "$heat, ${f.cpu_temp10/10}°C" } }
+    let gpu = if f.gpus.is_empty() { "" } else { let g = f.gpus[0]; "${units(g.used)} of ${units(g.total)}${if g.temp10 > 0 { ", ${g.temp10/10}°C" } else { "" }}" }
+    let down: u64 = 0
+    let up: u64 = 0
+    for n in f.networks { if !layered(n.name) { down += n.first; up += n.second } }
+    let read: u64 = 0
+    let write: u64 = 0
+    for d in f.disks { if !layered(d.name) { read += d.first; write += d.second } }
+    let full = s.exact || u.at == 0
+    let c = p.cx
+    let tags: Vec<(str,str,str,str,str,f32,f32,bool)> = [
+        ("organ:gpu","gpu","Graphics",if f.gpus.is_empty() && full { "None" } else { percent(metric(f,2)) },gpu,c-236.0,62.0,true),
+        ("organ:cpu","cpu","Processor",percent(metric(f,0)),heat,c+236.0,122.0,false),
+        ("organ:mem","mem","Memory",percent(metric(f,1)),if f.total == 0 { "" } else { "${units(sub(f.total,f.available))} of ${units(f.total)}" },c-236.0,186.0,true),
+        ("organ:disk","disk","Disks",if full { speed(read+write) } else { speed(metric(f,3)) },if full { "${units(read)} read, ${units(write)} written" } else { "" },c+236.0,446.0,false),
+        ("organ:net","net",if full { "Download" } else { "Network" },if full { speed(down) } else { speed(metric(f,4)) },"",c-280.0,376.0,true),
+        ("organ:net","net","Upload",if full { speed(up) } else { "" },"",c+280.0,376.0,false),
+    ]
+    for t in tags {
+        if t.3.is_empty() { continue }
+        let place = if p.narrow { "" } else { let x = (p.x+t.5*p.k).to_i64(); let y = (p.y+t.6*p.k).to_i64(); if t.7 { "right:${u.w.to_i64()-x}px;top:${y}px;" } else { "left:${x}px;top:${y}px;" } }
+        out.push("<button class='tag${if t.7 { " left" } else { "" }}${if u.open == t.0 { " on" } else { "" }}' style='${place}--c:var(--${t.1})' data-do='open:${t.0}'><span>${t.2}</span><b>${t.3}</b>${if t.4.is_empty() { "" } else { "<small>${t.4}</small>" }}</button>")
+    }
+    let n = u.slots.len()
+    for i in 0..n {
+        for x in s.cells {
+            if x.name != u.slots[i] { continue }
+            let (a,b) = cell_place(p,i,n)
+            let y = p.y+(b+34.0)*p.k
+            out.push("<button class='cell${if u.open == "app:${x.name}" { " on" } else { "" }}' style='left:${(p.x+a*p.k).to_i64()}px;top:${y.to_i64()}px;max-width:${(p.w/std.num.max(1,n).to_f32()*p.k*0.94).to_i64()}px' data-do='open:app:${esc(x.name)}'><b>${esc(x.name)}</b><small>${whole(x.cpu10,f.cores)}<br>${units(x.memory)}</small></button>")
+        }
+    }
+    out
+}

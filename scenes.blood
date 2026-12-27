@@ -77,6 +77,7 @@ priv fn scene(mut v: Server,query: Map<str,str>,control: bool) -> Scene needs { 
         }
     }
     let out = Scene { t: v.stamps[pos], frame: bare(v.frames[pos]), findings: diagnose(v.frames,pos), condition: condition(v.frames[pos]) }
+    for x in out.findings { let start = for t in v.frames[pos].tasks { if t.pid == x.pid { break t.start } } else { 0 }; out.births.push(start) }
     let cells = cells_of(v.frames[pos],v.s)
     let f = v.frames[pos]
     cells.sort_by { a,b => weight(b,f).cmp(weight(a,f)) }
@@ -177,7 +178,7 @@ priv fn opened(mut v: Server,id: str,cells: Vec<Cell>,control: bool,live: bool) 
         out.facts.push(fact("Memory",units(t.rss)))
         for g in f.gpus { for c in g.clients { if c.pid == pid { out.facts.push(fact("Video memory",units(c.bytes))) } } }
         if t.down+t.up > 0 { out.facts.push(fact("Network","↓ ${units(t.down)}/s   ↑ ${units(t.up)}/s")) }
-        out.facts.push(fact("State","${state_word(t.state)}, ${t.threads} threads, nice ${t.nice}"))
+        out.facts.push(fact("State","${state_word(t.state)}, ${t.threads} ${if t.threads == 1 { "thread" } else { "threads" }}, nice ${t.nice}"))
         out.facts.push(fact("Running for",age(sub(f.uptime,t.start/std.num.max(1,f.hz)))))
         out.facts.push(fact("Processor time",age(t.ticks/std.num.max(1,f.hz))))
         let b = v.s.probe
@@ -193,6 +194,7 @@ priv fn opened(mut v: Server,id: str,cells: Vec<Cell>,control: bool,live: bool) 
         for l in v.frames[links_at(v.frames,pos)].links { if l.pid == pid && out.links.len() < 40 { out.links.push(l.clone()) } }
         for j in 0..=pos { let at = task_at(v.frames[j],pid,t.start); out.trace.push(if at == NONE { 0 } else { v.frames[j].tasks[at].load10 }) }
         for o in f.tasks { if o.parent == pid && out.members.len() < 30 { out.members.push(task_line(f,v.s,o)) } }
+        out.secs = sub(v.stamps[pos],v.stamps[0])/1000
         if control && pid > 1 && pid != f.monitor_pid { out.buttons = [if t.state == "T" { "resume" } else { "pause" },"renice","end","force"] }
         return out
     }
@@ -215,6 +217,7 @@ priv fn opened(mut v: Server,id: str,cells: Vec<Cell>,control: bool,live: bool) 
         for l in v.frames[links_at(v.frames,pos)].links { if (pids.contains(l.pid) || (other && l.pid == 0)) && out.links.len() < 60 { out.links.push(l.clone()); out.gone = false } }
         if other { out.note = "Connections that belong to other accounts. Run systole as root to see which programs own them." }
         for j in 0..=pos { let sum: u64 = 0; for t in v.frames[j].tasks { if pids.contains(t.pid) { sum += t.load10 } }; out.trace.push(sum) }
+        out.secs = sub(v.stamps[pos],v.stamps[0])/1000
         sort_lines(mut out.members,"cpu")
         out.members.truncate(std.num.min(60,out.members.len()))
         return out
@@ -242,6 +245,7 @@ priv fn opened(mut v: Server,id: str,cells: Vec<Cell>,control: bool,live: bool) 
         }
         if out.gone { return out }
         for j in 0..=pos { for u in v.frames[j].units { if u.id == key { out.trace.push(u.cpu10) } } }
+        out.secs = sub(v.stamps[pos],v.stamps[0])/1000
         if live && v.s.unit.id == key {
             out.logs = v.s.unit.logs.clone()
             for t in f.tasks { if v.s.unit.pids.contains(t.pid) { out.members.push(task_line(f,v.s,t)) } }
