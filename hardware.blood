@@ -1,0 +1,184 @@
+namespace systole
+
+priv fn open_gpu() -> u64 needs { Native } {
+    if std.os.target_os() == 0u8 {
+        let lib = Native.load(c"libnvidia-ml.so.1",1)
+        if lib == 0 { return 0 }
+        let init = Native.symbol(lib,c"nvmlInit_v2")
+        if init != 0 && Native.init(init) == 0 { return lib }
+    }
+    0
+}
+
+priv fn nvidia(lib: u64,mut gpus: Vec<Gpu>) needs { Native } {
+    if std.os.target_os() == 0u8 {
+        if lib == 0 { return }
+        let handle = Native.symbol(lib,c"nvmlDeviceGetHandleByIndex_v2")
+        if handle == 0 { return }
+        for i in 0..16 {
+            let dev: u64 = 0
+            if Native.device(handle,i.to_u32(),mut dev) != 0 { break }
+            let gpu = Gpu { name: "NVIDIA $i" }
+            let raw = Vec.filled<u8>(96,0)
+            let name = Native.symbol(lib,c"nvmlDeviceGetName")
+            if name != 0 && Native.text(name,dev,mut raw.items.slice_mut(0,96),96) == 0 {
+                let n: u64 = 0
+                while n < 96 && raw[n] != 0 { n += 1 }
+                gpu.name = (raw.to_str_range(0,n) ?? "GPU $i").replace("NVIDIA ","")
+            }
+            let data = Vec.filled<u32>(10,0)
+            let util = Native.symbol(lib,c"nvmlDeviceGetUtilizationRates")
+            if util != 0 && Native.query(util,dev,mut data.items.slice_mut(0,10)) == 0 { gpu.busy10 = data[0].to_u64()*10 }
+            let mem = Native.symbol(lib,c"nvmlDeviceGetMemoryInfo_v2")
+            data[0] = 33554472
+            if mem != 0 && Native.query(mem,dev,mut data.items.slice_mut(0,10)) == 0 {
+                gpu.used = data[8].to_u64()+4294967296*data[9].to_u64()
+                gpu.total = data[2].to_u64()+4294967296*data[3].to_u64()
+            }
+            let power = Native.symbol(lib,c"nvmlDeviceGetPowerUsage")
+            if power != 0 && Native.query(power,dev,mut data.items.slice_mut(0,10)) == 0 { gpu.watts10 = data[0].to_u64()/100 }
+            let limit = Native.symbol(lib,c"nvmlDeviceGetEnforcedPowerLimit")
+            if limit != 0 && Native.query(limit,dev,mut data.items.slice_mut(0,10)) == 0 { gpu.limit10 = data[0].to_u64()/100 }
+            let fan = Native.symbol(lib,c"nvmlDeviceGetFanSpeed")
+            if fan != 0 && Native.query(fan,dev,mut data.items.slice_mut(0,10)) == 0 { gpu.fan = data[0].to_u64() }
+            let temp = Native.symbol(lib,c"nvmlDeviceGetTemperature")
+            let clock = Native.symbol(lib,c"nvmlDeviceGetClockInfo")
+            let v: u32 = 0
+            if temp != 0 && Native.field(temp,dev,0,mut v) == 0 { gpu.temp10 = v.to_u64()*10 }
+            if clock != 0 && Native.field(clock,dev,0,mut v) == 0 { gpu.mhz = v.to_u64() }
+            // A process can appear in both lists with the same allocation, so keep the larger one.
+            let lists = [Native.symbol(lib,c"nvmlDeviceGetGraphicsRunningProcesses_v3"),Native.symbol(lib,c"nvmlDeviceGetComputeRunningProcesses_v3")]
+            for fp in lists {
+                let count: u32 = 256
+                let buf = Vec.filled<u64>(768,0)
+                if fp == 0 || Native.clients(fp,dev,mut count,mut buf.items.slice_mut(0,768)) != 0 { continue }
+                for j in 0..std.num.min(count.to_u64(),256) {
+                    let pid = buf[j*3]%4294967296
+                    let bytes = buf[j*3+1]
+                    if bytes == std.u64.MAX { continue }
+                    let seen = false
+                    for c in mut gpu.clients { if c.pid == pid { c.bytes = std.num.max(c.bytes,bytes); seen = true } }
+                    if !seen { gpu.clients.push(Client { pid, bytes }) }
+                }
+            }
+            gpu.clients.sort_by { a,b => b.bytes.cmp(a.bytes) }
+            gpus.push(move gpu)
+        }
+    }
+}
+
+priv fn level(path: str) -> u64 needs { std.sys.Fs } { num(read(path).trim()) }
+
+priv fn radeon(mut gpus: Vec<Gpu>) needs { std.sys.Fs } {
+    for card in std.sys.Fs.list("/sys/class/drm") ?? [] {
+        if !card.name.starts_with("card") || card.name.contains("-") { continue }
+        let root = "/sys/class/drm/${card.name}/device"
+        if read("$root/vendor").trim() != "0x1002" { continue }
+        let gpu = Gpu { name: "AMD Radeon", busy10: level("$root/gpu_busy_percent")*10, used: level("$root/mem_info_vram_used"), total: level("$root/mem_info_vram_total") }
+        for d in std.sys.Fs.list("$root/hwmon") ?? [] {
+            let mon = "$root/hwmon/${d.name}"
+            gpu.temp10 = level("$mon/temp1_input")/100
+            gpu.watts10 = std.num.max(level("$mon/power1_average"),level("$mon/power1_input"))/100000
+            gpu.limit10 = level("$mon/power1_cap")/100000
+            gpu.mhz = level("$mon/freq1_input")/1000000
+        }
+        gpus.push(move gpu)
+    }
+}
+
+priv fn cpu_temperature() -> u64 needs { std.sys.Fs } {
+    for d in std.sys.Fs.list("/sys/class/hwmon") ?? [] {
+        let root = "/sys/class/hwmon/${d.name}"
+        let name = read("$root/name").trim()
+        if name == "k10temp" || name == "coretemp" || name == "zenpower" || name == "cpu_thermal" { return level("$root/temp1_input")/100 }
+    }
+    0
+}
+
+/// Everything here can block on a device, NVMe drives especially, so it runs every five seconds.
+priv fn sensors() -> Vec<str> needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    for d in std.sys.Fs.list("/sys/class/hwmon") ?? [] {
+        let root = "/sys/class/hwmon/${d.name}"
+        let name = read("$root/name").trim()
+        let temp = level("$root/temp1_input")
+        let fan = level("$root/fan1_input")
+        if temp > 0 && name != "amdgpu" { lines.push("${part(name)}|${temp/1000}°C") }
+        if fan > 0 { lines.push("$name fan|$fan rpm") }
+    }
+    for b in std.sys.Fs.list("/sys/class/power_supply") ?? [] {
+        let root = "/sys/class/power_supply/${b.name}"
+        let percent = read("$root/capacity").trim()
+        if !percent.is_empty() { lines.push("${b.name}|$percent% ${read("$root/status").trim()}") }
+    }
+    lines
+}
+
+priv fn part(driver: str) -> str {
+    if driver.starts_with("r8169") || driver.starts_with("igc") || driver.starts_with("e1000") { return "ethernet" }
+    if driver.ends_with("xhci") { return "usb controller" }
+    if driver.ends_with("wmi") || driver.starts_with("nct") || driver.starts_with("it87") { return "motherboard" }
+    match driver { "k10temp" | "coretemp" | "zenpower" => "processor", "nvme" => "nvme drive", "acpitz" => "chassis", "spd5118" | "jc42" => "memory module", _ => driver.clone() }
+}
+priv fn mounts() -> Vec<Mount> needs { std.sys.Fs, Native } {
+    let out: Vec<Mount> = []
+    if std.os.target_os() == 0u8 {
+        let seen: Vec<str> = []
+        for line in read("/proc/mounts").lines() {
+            let w = words(line)
+            if w.len() < 3 || !w[0].starts_with("/dev/") || w[2] == "squashfs" || seen.contains(w[0]) { continue }
+            seen.push(w[0].clone())
+            let path = w[1].replace("\\040"," ")
+            let raw = std.bytes.of_str(path)
+            raw.push(0)
+            let data = Vec.filled<u64>(32,0)
+            if Native.space(raw.view_of(),mut data.items.slice_mut(0,32)) != 0 || data[2] == 0 { continue }
+            out.push(Mount { path: move path, device: w[0].clone(), kind: w[2].clone(), used: sub(data[2],data[3])*data[1], total: data[2]*data[1] })
+        }
+    }
+    out
+}
+
+priv fn clocks(cores: u64) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    for i in 0..cores {
+        let khz = level("/sys/devices/system/cpu/cpu$i/cpufreq/scaling_cur_freq")
+        if khz == 0 { break }
+        out.push(khz/1000)
+    }
+    out
+}
+
+priv fn extras(mut f: Frame,prev: Frame,gpu: u64) needs { std.sys.Fs, Native } {
+    if std.os.target_os() == 2u8 { f.monitor_pid = Native.win_pid().to_u64() }
+    if std.os.target_os() == 0u8 || std.os.target_os() == 1u8 { f.monitor_pid = Native.self_pid().to_u64() }
+    if prev.sensor_ns == 0 || sub(f.time_ns,prev.sensor_ns) >= 1000000000 {
+        if std.os.target_os() == 0u8 {
+            nvidia(gpu,mut f.gpus)
+            radeon(mut f.gpus)
+            f.gpus.sort_by { a,b => b.total.cmp(a.total) }
+            f.clocks = clocks(f.cores)
+            f.cpu_temp10 = cpu_temperature()
+        }
+        f.sensor_ns = f.time_ns
+    } else {
+        f.gpus = prev.gpus.clone()
+        f.clocks = prev.clocks.clone()
+        f.cpu_temp10 = prev.cpu_temp10
+        f.sensor_ns = prev.sensor_ns
+    }
+    if prev.slow_ns == 0 || sub(f.time_ns,prev.slow_ns) >= 5000000000 {
+        if std.os.target_os() == 0u8 {
+            f.sensors = sensors()
+            f.mounts = mounts()
+        }
+        f.slow_ns = f.time_ns
+    } else {
+        f.sensors = prev.sensors.clone()
+        f.mounts = prev.mounts.clone()
+        f.slow_ns = prev.slow_ns
+    }
+    f.vitals = vitals(f)
+    if f.count == 0 { f.count = f.tasks.len() }
+    f.cost_us = (std.perf.now_ns()-f.time_ns)/1000
+}
