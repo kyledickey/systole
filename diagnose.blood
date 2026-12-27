@@ -39,6 +39,9 @@ priv fn diagnose(frames: Vec<Frame>,at: u64) -> Vec<Finding> {
         for b in busy { if who.len() < 3 { who.push("${f.tasks[b.0].name} ${percent(b.1/cores)}") } }
         out.push(Finding { level: if cpu >= 950 { 3 } else { 2 }, area: "cpu", title: "The processor is full", detail: "${percent(cpu)} busy. Biggest users: ${std.text.join(who,", ")} of the whole machine.", advice: "End or lower the priority of the biggest user, or wait for it to finish.", pid: if busy.is_empty() { 0 } else { f.tasks[busy[0].0].pid } })
     }
+    // One note for all copies of a program, however many of them are running.
+    let single: Map<str,u64> = Map.new()
+    for b in busy { if b.1 >= 950 && b.1 < 1100 { let n = f.tasks[b.0].name.clone(); let seen = single.lookup(n) ?? 0; let _ = single.replace(n,seen+1) } }
     for b in busy {
         let t = f.tasks[b.0]
         if b.1 < 700 || t.pid == f.monitor_pid || t.pid == 0 { continue }
@@ -48,7 +51,9 @@ priv fn diagnose(frames: Vec<Frame>,at: u64) -> Vec<Finding> {
         if f.uptime > 0 && alive >= 7200 && spent*100/alive >= 60 {
             out.push(Finding { level: 2, area: "cpu", title: "${t.name} looks stuck", detail: "Using ${percent(b.1)} of a core now, and has averaged ${spent*100/alive}% since it started ${age(alive)} ago.", advice: "If you do not expect that, restart it.", pid: t.pid })
         } else if cpu < 850 && b.1 >= 950 && b.1 < 1100 {
-            out.push(Finding { level: 1, area: "cpu", title: "${t.name} is limited by one core", detail: "It is using ${percent(b.1)} of one core while the whole processor is ${percent(cpu)} busy, so more cores would not speed it up.", pid: t.pid })
+            let copies = single.remove(t.name.clone()) ?? 0
+            if copies == 0 { continue }
+            out.push(Finding { level: 1, area: "cpu", title: if copies == 1 { "${t.name} is limited by one core" } else { "$copies ${t.name} processes are each limited by one core" }, detail: "${if copies == 1 { "It is" } else { "The busiest is" }} using ${percent(b.1)} of one core while the whole processor is ${percent(cpu)} busy, so more cores would not speed ${if copies == 1 { "it" } else { "them" }} up.", pid: t.pid })
         }
     }
     let free = rate(f.available,f.total,1000)

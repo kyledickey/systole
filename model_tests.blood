@@ -408,3 +408,74 @@ test "hours of history come back whole, thinned and attributed" {
     // A clock set back does not reorder anything.
     assert file_sample(mut a,s,Frame {},5) == a.last
 }
+
+test "copies of one busy program make one finding" {
+    let list: Vec<Frame> = []
+    for i in 0u64..4 {
+        let tasks: Vec<Task> = []
+        for k in 0u64..5 { tasks.push(Task { pid: 10+k, start: 1, name: "calc", ticks: 100, rss: 1, cpu10: 990, load10: 990 }) }
+        list.push(Frame { seq: i, time_ns: (i+1)*1000000000, elapsed_ns: 1000000000, cores: 16, vitals: [320,300,0,0,0], total: 100, available: 70, tasks: move tasks })
+    }
+    let found = diagnose(list,3)
+    assert found.len() == 1
+    assert found[0].title == "5 calc processes are each limited by one core"
+}
+test "the page keeps its window inside what was recorded" {
+    let u = begin(Hello { control: true },Ui { theme: NONE })
+    u = step(move u,"beat:1000000:990000").ui
+    // Ten seconds of history still get a readable minute.
+    assert u.to == 1000000 && u.from == 940000
+    u = step(move u,"beat:8000000:990000").ui
+    assert u.to-u.from == 600000
+    u = step(move u,"zoom:0.5:0.5").ui
+    assert u.to-u.from == 300000 && !u.follow
+    let middle = (u.from+u.to)/2
+    assert middle > 7699000 && middle < 7701000
+    u = step(move u,"pick:0.5").ui
+    assert u.at > 7699000 && u.at < 7701000
+    // Nothing can be ended while looking at the past.
+    assert step(u.clone(),"do:pause:pid:5:6").post.is_none()
+    u = step(move u,"key:Escape").ui
+    assert u.at == 0
+    assert step(u.clone(),"do:pause:pid:5:6").post == .Some(Order { what: "pause", id: "pid:5:6" })
+    u = step(move u,"select:0.75:0.25").ui
+    assert u.sel_a < u.sel_b
+    for i in 0..60 { u = step(move u,"zoom:0.3:0.9").ui }
+    assert u.to-u.from == SHORTEST
+    for i in 0..60 { u = step(move u,"zoom:4:0.1").ui }
+    assert u.from >= 600000 && u.to <= 8000000
+}
+test "names from other programs cannot become markup" {
+    let bad = "<img src=x onerror='a'>&\""
+    let u = Ui { open: "app:$bad", slots: [bad.clone()], at: 0 }
+    let s = Scene { t: 1, cells: [Cell { name: bad.clone(), n: 1 }], lines: [Line { id: "app:$bad", name: bad.clone(), note: bad.clone() }], open: Open { id: "app:$bad", title: bad.clone(), note: bad.clone(), logs: [bad.clone()], facts: [fact("x",bad)], buttons: ["end"] } }
+    for t in [table_html(u,s),side_html(u,s,Frame {},Frame {}),labels_html(u,s,Frame {})] { assert !t.contains("<img") && !t.contains("onerror='") }
+}
+test "apps keep their place on the body while they matter" {
+    let u = Ui {}
+    settle(mut u,[Cell { name: "a" },Cell { name: "b" }])
+    settle(mut u,[Cell { name: "b" },Cell { name: "c" },Cell { name: "a" }])
+    assert u.slots[0] == "a" && u.slots[1] == "b" && u.slots[2] == "c"
+    settle(mut u,[Cell { name: "d" },Cell { name: "c" }])
+    assert u.slots[0] == "d" && u.slots[2] == "c"
+}
+test "requests are read whole, and doubtful ones refused" {
+    let read_it: fn(str) -> (Request,u64) = { t => parse_request(std.bytes.Bytes.from_vec(std.bytes.of_str(t))) }
+    let (r,n) = read_it("GET /scene?q=a%20b&t=5 HTTP/1.1\r\nHost: localhost:1\r\nCookie: x=1\r\n\r\nGET")
+    assert r.path == "/scene" && r.query.lookup("q") == .Some("a b") && r.heads.lookup("host") == .Some("localhost:1") && n > 0
+    assert read_it("GET / HTTP/1.1\r\nHost: a").1 == 0
+    assert read_it("POST /act HTTP/1.1\r\nContent-Length: 5\r\n\r\nabc").1 == 0
+    assert read_it("POST /act HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 3\r\n\r\nabcde").1 == NONE
+    assert read_it("POST /act HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").1 == NONE
+}
+test "only this machine's own names open the server" {
+    let v = Server { a: Archive {}, s: State {}, w: Watch {}, port: 12080, shared: "10.0.0.9" }
+    assert host_ok(v,"127.0.0.1:12080",true) && host_ok(v,"localhost:12080",true)
+    assert !host_ok(v,"evil.com:12080",true) && !host_ok(v,"127.0.0.1:80",true) && !host_ok(v,"10.0.0.9:12080",true)
+    assert host_ok(v,"10.0.0.9:12080",false) && host_ok(v,"kyle-pc:12080",false) && host_ok(v,"kyle-pc.tail1.ts.net:12080",false)
+    assert !host_ok(v,"evil.com:12080",false)
+    v.sessions.push(("OWNERTOKEN",OWNER))
+    let r = Request {}
+    r.heads.insert("cookie","a=b; systole_12080=OWNERTOKEN")
+    assert role_of(v,r,true) == OWNER && role_of(v,r,false) == NOBODY
+}
