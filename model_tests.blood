@@ -479,3 +479,11 @@ test "only this machine's own names open the server" {
     r.heads.insert("cookie","a=b; systole_12080=OWNERTOKEN")
     assert role_of(v,r,true) == OWNER && role_of(v,r,false) == NOBODY
 }
+
+test "older moments keep every organ the machine has" {
+    let now = Frame { gpus: [Gpu { name: "g" }], disks: [Counter { name: "nvme0n1", a: 0, b: 0 },Counter { name: "nvme1n1", a: 0, b: 0 },Counter { name: "dm-0", a: 0, b: 0 }] }
+    let m = Vec.filled<f32>(M_SIZE,0.0)
+    body_model(Ui {},Scene { exact: false },Frame { vitals: [100,200,0,4000000,0] },now,mut m.items.slice_mut(0,M_SIZE))
+    assert m[M_DISKS] == 2.0 && m[M_HASGPU] == 1.0
+    assert m[M_DISK] > 0.0 && m[M_DISK+3] == m[M_DISK]
+}
