@@ -260,7 +260,7 @@ priv fn flag_list() -> Vec<Flag> {
         Flag { name: "version", value: "", about: "Show the version" },
     ]
 }
-priv const VERSION: str = "0.1.0"
+priv const VERSION: str = "0.1.1"
 priv const DASHBOARD_FLAGS: str = "interval history config no-mouse version"
 
 priv fn verb_at(name: str) -> u64 {
