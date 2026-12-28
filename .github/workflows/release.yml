@@ -1,0 +1,78 @@
+# Push a tag such as v0.1.0 to build and publish a release. Run it by hand to only build the archives.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    # Debian 12 has the oldest C library systole can use, so the result runs on everything newer.
+    container: ${{ matrix.container }}
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        include:
+          - { target: linux-x86_64, runner: ubuntu-24.04, container: "debian:12" }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm, container: "debian:12" }
+          - { target: macos-arm64, runner: macos-15 }
+    env:
+      # Any processor of this architecture, not only ones like the build machine.
+      BLOOD_CPU: generic
+    steps:
+      - name: Install Clang
+        if: matrix.container
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates clang-16 curl git lld-16
+          ln -s /usr/bin/clang-16 /usr/local/bin/clang
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-blood
+      - name: The tag matches the program
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          grep -q "VERSION: str = \"${GITHUB_REF_NAME#v}\"" src/cli.blood
+          grep -q "version: \"${GITHUB_REF_NAME#v}\"" package.blood
+      - run: blood test
+      - run: blood build -o systole
+      - name: Pack
+        shell: bash
+        run: |
+          ./systole --version
+          name="systole-${{ matrix.target }}"
+          mkdir "$name"
+          cp systole LICENSE README.md example.conf "$name/"
+          tar czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: systole-${{ matrix.target }}
+          path: systole-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp install.sh dist/
+          cd dist
+          sha256sum systole-*.tar.gz > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes ./*
