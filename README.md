@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/images/banner-light.svg">
-    <img src="docs/images/banner-dark.svg" alt="systole. A system monitor you can rewind." width="100%">
+    <img src="docs/images/banner-dark.svg" alt="systole" width="100%">
   </picture>
 </p>
 
@@ -9,12 +9,10 @@
   <a href="https://github.com/kyledickey/systole/actions/workflows/ci.yml"><img src="https://github.com/kyledickey/systole/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
 
-Something spiked a minute ago and it's already gone. Systole remembers it. Drag back along the
-timeline and the whole screen returns to that moment, process list included, with the tallest peak
-labelled by whatever caused it.
+Systole is a system monitor for Linux, with early macOS support. It shows CPU, memory, GPU, disk, network and
+processes in your terminal or in a browser, and prints the same readings as text or JSON for scripts.
 
-It runs in the terminal, as a live web page, and as plain commands for scripts and agents. One small
-binary, no root, written in [Blood](https://blood-lang.org).
+It is a single binary, runs without root, and is written in [Blood](https://blood-lang.org).
 
 ![The systole dashboard in a terminal](docs/images/terminal.png)
 
@@ -30,24 +28,23 @@ This puts the latest release in `~/.local/bin` after checking its checksum. You 
 archive from [Releases](https://github.com/kyledickey/systole/releases), or
 [build it yourself](docs/development.md).
 
-## In the terminal
+## Terminal
 
-```sh
-systole
-```
+Run `systole` to open the dashboard. The mouse works, and these keys cover most of it:
 
-| | |
+| Key | |
 | --- | --- |
-| Drag a waveform, or ← → | Go back in time |
-| `[` `]` | Jump between spikes |
-| `space` | Pause, or return to live |
+| `↑` `↓` | Select a process |
+| `x` `z` `n` | End it, pause it, or lower its priority |
+| `/` | Filter by name, command, user or pid |
+| `v` | Switch between processes, services and network |
 | `w` | Explain what is slowing the machine down |
-| `/` | Filter |
-| `esc` | Everything else: settings, twelve themes and all the keys |
+| `←` `→` | Look back through the last two minutes |
+| `esc` | Settings, themes and every other key |
 
-The mouse works throughout. [All controls](docs/guide.md#the-dashboard)
+The [guide](docs/guide.md#the-dashboard) lists all of them.
 
-## In the browser
+## Browser
 
 ```sh
 systole serve
@@ -55,33 +52,28 @@ systole serve
 
 ![The systole web page](docs/images/web.png)
 
-Six hours of history, every core, a memory map, and what each app was doing at any point. Drag across
-a stretch to see who was responsible for it.
-
-Only your own computer can connect, unless you share it:
+The page adds per-core charts, a memory map, usage by app and six hours of history. Only your own
+computer can open it unless you share it:
 
 ```sh
-systole serve --share lan          # devices on your network
-systole serve --share tailscale    # over Tailscale
+systole serve --share lan
+systole serve --share tailscale
 ```
 
-Other devices pair with a one-time code and can only look, unless you add `--control`.
+Other devices pair with a one-time code. They can look but not touch, unless you add `--control`.
 [More on sharing](docs/guide.md#the-web-page)
 
-## In scripts
-
-Every command prints text for people, or the same facts with `--json`.
+## Scripts
 
 ```sh
-systole status                     # the whole machine at a glance
-systole why                        # what is slowing it down, worst first
-systole top postgres               # the busiest matching processes
-systole run cargo build            # measure a command, compare it with earlier runs
-systole record day.ndjson          # save samples, then: systole replay day.ndjson
+systole status              # the whole machine at a glance
+systole why                 # what is slowing it down, worst first
+systole top postgres        # the busiest processes matching a name
+systole run cargo build     # run a command and report what it used
 ```
 
-There are also `services`, `logs`, `net`, `disks`, `gpu`, `inspect`, `diff` and more.
-See `systole help`.
+Add `--json` to get data instead of text. `systole why` exits with 1 when it finds something serious.
+`systole help` lists the rest, including services, logs, disks, connections and recordings.
 
 ## Platforms
 
