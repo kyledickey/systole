@@ -26,11 +26,6 @@ pub struct Ui {
     pub host: str = ""
     pub os: str = ""
     pub chip: str = ""
-    /// Size of the body map in pixels.
-    pub w: u64 = 1000
-    pub h: u64 = 640
-    /// Which app sits at which place, so cells do not trade places every second.
-    pub slots: Vec<str> = []
     pub lost: bool = false
 }
 @derive(std.Json)
@@ -85,7 +80,6 @@ priv fn step(move u: Ui,what: str) -> Step {
             if u.follow { catch_up(mut u) }
         },
         "lost" => u.lost = true,
-        "size" => { if parts.len() == 2 { u.w = std.num.max(200,num(parts[0])); u.h = std.num.max(200,num(parts[1])) } },
         "open" => { u.ask = ""; u.open = if u.open == arg { "" } else { arg.clone() } },
         "show" => { u.ask = ""; u.open = arg.clone() },
         "close" => { u.ask = ""; u.open = "" },
@@ -160,22 +154,6 @@ priv fn step(move u: Ui,what: str) -> Step {
     Step { ui: move u, post: move post }
 }
 
-/// Apps keep their place on the map until they no longer matter.
-priv fn settle(mut u: Ui,cells: Vec<Cell>) {
-    let most: u64 = if u.w < 620 { 5 } else { 10 }
-    while u.slots.len() > most { let _ = u.slots.try_remove(u.slots.len()-1) }
-    let keep: Vec<str> = []
-    for i in 0..u.slots.len() { if !cells.any({ c => c.name == u.slots[i] }) { u.slots[i] = "" } else { keep.push(u.slots[i].clone()) } }
-    for i in 0..std.num.min(most,cells.len()) {
-        if keep.contains(cells[i].name) { continue }
-        let free = NONE
-        for j in 0..u.slots.len() { if u.slots[j].is_empty() { free = j; break } }
-        if free == NONE && u.slots.len() < most { u.slots.push(""); free = u.slots.len()-1 }
-        if free == NONE { break }
-        u.slots[free] = cells[i].name.clone()
-    }
-}
-
 priv fn esc(t: str) -> str { t.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("'","&#39;").replace("\"","&quot;") }
 priv fn css(c: u64) -> str { "#${std.text.fmt_hex_u64(c,6)}" }
 priv fn speed(n: u64) -> str { "${units(n)}/s" }
@@ -206,8 +184,10 @@ priv fn table_html(u: Ui,s: Scene) -> str {
     let out = "<table class='v${u.view}'><thead><tr>"
     for c in cols { out.push("<th${if u.sort == c.key { " class='on' aria-sort='descending'" } else { "" }}><button data-do='sort:${c.key}'>${c.name}</button></th>") }
     out.push("</tr></thead><tbody>")
+    // Bars compare the rows with each other. The floor keeps a quiet machine from looking busy.
+    let most: u64 = s.frame.cores*100
     let top: u64 = 1
-    for l in s.lines { top = std.num.max(top,l.memory) }
+    for l in s.lines { top = std.num.max(top,l.memory); most = std.num.max(most,l.cpu10) }
     for l in s.lines {
         out.push("<tr data-do='open:${esc(l.id)}'${if u.open == l.id { " class='on'" } else if l.off { " class='off'" } else { "" }}>")
         for c in cols {
@@ -215,8 +195,8 @@ priv fn table_html(u: Ui,s: Scene) -> str {
                 "name" => {
                     out.push("<td><div class='who'><b>${esc(l.name)}</b><small>${esc(l.note)}</small></div></td>")
                 },
-                "cpu" => out.push("<td class='meter'><span style='--v:${scale(l.cpu10,s.frame.cores*1000)};--c:var(--cpu)'></span>${if l.cpu10 == 0 { "<i>·</i>" } else { whole(l.cpu10,s.frame.cores) }}</td>"),
-                "memory" => out.push("<td class='meter'><span style='--v:${scale(l.memory,s.frame.total)};--c:var(--mem)'></span>${if l.memory == 0 { "<i>·</i>" } else { units(l.memory) }}</td>"),
+                "cpu" => out.push("<td class='meter'><span style='--v:${scale(l.cpu10,most)};--c:var(--cpu)'></span>${if l.cpu10 == 0 { "<i>·</i>" } else { whole(l.cpu10,s.frame.cores) }}</td>"),
+                "memory" => out.push("<td class='meter'><span style='--v:${scale(l.memory,top)};--c:var(--mem)'></span>${if l.memory == 0 { "<i>·</i>" } else { units(l.memory) }}</td>"),
                 "down" => out.push("<td>${quiet_rate(l.a)}</td>"),
                 "up" => out.push("<td>${quiet_rate(l.b)}</td>"),
                 "traffic" => out.push("<td>${quiet_rate(l.a+l.b)}</td>"),
@@ -235,6 +215,34 @@ priv fn tabs_html(u: Ui,s: Scene) -> str {
     let out = ""
     let names = ["Processes","Services","Network","Apps"]
     for i in [0u64,3,1,2] { out.push("<button role='tab' aria-selected='${u.view == i}' data-do='view:$i'>${names[i]}${if u.view == i && s.t != 0 { "<small>${s.total}</small>" } else { "" }}</button>") }
+    out
+}
+
+/// The readings beside the timeline, one beside each lane. `now` knows which parts the machine has.
+priv fn vitals_html(u: Ui,s: Scene,f: Frame,now: Frame) -> str {
+    let fast: u64 = 0
+    for c in f.clocks { fast = std.num.max(fast,c) }
+    let heat = if fast > 0 { "${fast/1000}.${fast%1000/100} GHz" } else { "" }
+    if f.cpu_temp10 > 0 { heat = if heat.is_empty() { "${f.cpu_temp10/10}°C" } else { "$heat, ${f.cpu_temp10/10}°C" } }
+    let gpu = if f.gpus.is_empty() { "" } else { let g = f.gpus[0]; "${units(g.used)} of ${units(g.total)}${if g.temp10 > 0 { ", ${g.temp10/10}°C" } else { "" }}" }
+    let down: u64 = 0
+    let up: u64 = 0
+    for n in f.networks { if !layered(n.name) { down += n.first; up += n.second } }
+    let read: u64 = 0
+    let write: u64 = 0
+    for d in f.disks { if !layered(d.name) { read += d.first; write += d.second } }
+    let full = s.exact || u.at == 0
+    let out = ""
+    for v in [
+        ("cpu","Processor",percent(metric(f,0)),heat),
+        ("mem","Memory",percent(metric(f,1)),if f.total == 0 { "" } else { "${units(sub(f.total,f.available))} of ${units(f.total)}" }),
+        ("gpu","GPU",percent(metric(f,2)),gpu),
+        ("disk","Disk",speed(metric(f,3)),if full { "${units(read)} read, ${units(write)} written" } else { "" }),
+        ("net","Network",speed(metric(f,4)),if full { "${units(down)} down, ${units(up)} up" } else { "" }),
+    ] {
+        if v.0 == "gpu" && now.gpus.is_empty() { continue }
+        out.push("<button${if u.open == "vital:${v.0}" { " class='on'" } else { "" }} style='--c:var(--${v.0})' data-do='open:vital:${v.0}'><span>${v.1}</span><b>${v.2}</b><small>${v.3}</small></button>")
+    }
     out
 }
 
@@ -270,7 +278,7 @@ priv fn asking(what: str,name: str) -> (str,str) {
     }
 }
 priv fn buttons_html(u: Ui,o: Open) -> str {
-    if o.buttons.is_empty() { return if !u.control && !u.open.starts_with("organ:") && !u.open.starts_with("app:") && u.at == 0 { "<p class='note'>This device can only look.</p>" } else { "" } }
+    if o.buttons.is_empty() { return if !u.control && !u.open.starts_with("vital:") && !u.open.starts_with("app:") && u.at == 0 { "<p class='note'>This device can only look.</p>" } else { "" } }
     if !u.ask.is_empty() {
         let what = u.ask[0..u.ask.find(":") ?? u.ask.len()].clone()
         let (question,yes) = asking(what,o.title)
@@ -299,14 +307,12 @@ priv fn findings_html(s: Scene) -> str {
 priv fn side_html(u: Ui,s: Scene,f: Frame,now: Frame) -> str {
     let o = s.open
     if u.open.is_empty() {
-        let out = "<header><h2>${if s.findings.is_empty() { "Nothing is slowing this machine down" } else if s.findings[0].level == 1 { "Running fine, with a note" } else { "Something is slowing this machine down" }}</h2><p>${esc(s.condition)}</p></header>"
+        let out = "<header><h2>${if s.findings.is_empty() { "Nothing is slowing this machine down" } else if s.findings[0].level == 1 { "Running fine, with a note" } else { "Something is slowing this machine down" }}</h2></header>"
         if !s.exact { out.push("<p class='note'>Only the vitals and the apps were kept for this moment. Single processes are kept for the last two minutes.</p>") }
         out.push(findings_html(s))
         if f.pressure.len() == 5 && s.exact {
             out.push("<h3>Time spent waiting</h3><p class='note'>How much of the last ten seconds some work could not continue because it needed this.</p>")
-            out.push(gauge_html("Processor",f.pressure[0],1000,percent(f.pressure[0]),"cpu"))
-            out.push(gauge_html("Memory",f.pressure[1],1000,percent(f.pressure[1]),"mem"))
-            out.push(gauge_html("Disk",f.pressure[3],1000,percent(f.pressure[3]),"disk"))
+            for w in [("Processor",0u64,"cpu"),("Memory",1,"mem"),("Disk",3,"disk")] { out.push("<div class='wait' style='--v:${scale(f.pressure[w.1],1000)};--c:var(--${w.2})'>${w.0}<span></span><b>${percent(f.pressure[w.1])}</b></div>") }
             // Linux files a program resting in io_uring under waiting, which reads as a busy disk when nothing is wrong.
             if f.pressure[3] >= 300 && !f.disks.any({ d => d.busy10 >= 200 }) { out.push("<p class='note'>The disks themselves are idle, so nothing is held up. This usually means a program keeps a request open while it waits for work, which Linux counts too.</p>") }
         }
@@ -320,11 +326,11 @@ priv fn side_html(u: Ui,s: Scene,f: Frame,now: Frame) -> str {
         out.push("</dl>")
         return out
     }
-    if u.open.starts_with("organ:") {
+    if u.open.starts_with("vital:") {
         let out = ""
         let ready = o.id == u.open
         match u.open {
-            "organ:cpu" => {
+            "vital:cpu" => {
                 out.push(head_html("Processor",u.chip,"cpu"))
                 out.push(gauge_html("Busy",metric(f,0),1000,"${dec(metric(f,0))}%","cpu"))
                 if f.cpu.len() > 1 {
@@ -337,12 +343,12 @@ priv fn side_html(u: Ui,s: Scene,f: Frame,now: Frame) -> str {
                 for c in f.clocks { fast = std.num.max(fast,c) }
                 if fast > 0 { out.push(row("Fastest core","${fast/1000}.${fast%1000/100} GHz")) }
                 if f.cpu_temp10 > 0 { out.push(row("Temperature","${f.cpu_temp10/10}°C")) }
-                if !f.load.is_empty() { let l = words(f.load); if l.len() >= 3 { out.push(row("Average load","${l[0]}, ${l[1]}, ${l[2]} over 1, 5, 15 min")) } }
+                if !f.load.is_empty() { let l = words(f.load); if l.len() >= 3 { out.push(row("Load, 1/5/15 min","${l[0]}  ${l[1]}  ${l[2]}")) } }
                 if f.pressure.len() == 5 { out.push(row("Work kept waiting",percent(f.pressure[0]))) }
                 out.push("</dl>")
                 if ready { out.push(list_html("Using it most",o.members,"cpu",f.cores)) }
             },
-            "organ:mem" => {
+            "vital:mem" => {
                 out.push(head_html("Memory","${units(sub(f.total,f.available))} of ${units(f.total)} in use","mem"))
                 out.push(gauge_html("In use",metric(f,1),1000,"${dec(metric(f,1))}%","mem"))
                 if f.swap > 0 { out.push(gauge_html("Swap",sub(f.swap,f.swap_free),f.swap,"${units(sub(f.swap,f.swap_free))} of ${units(f.swap)}","mem")) }
@@ -356,7 +362,7 @@ priv fn side_html(u: Ui,s: Scene,f: Frame,now: Frame) -> str {
                 }
                 if ready { out.push(list_html("Using it most",o.members,"memory",f.cores)) }
             },
-            "organ:gpu" => {
+            "vital:gpu" => {
                 out.push(head_html("Graphics",if f.gpus.is_empty() { if s.exact { "No supported GPU was found" } else { "${dec(metric(f,2))}% busy at this moment" } } else { "" },"gpu"))
                 for g in f.gpus {
                     out.push("<h3>${esc(g.name)}</h3>${gauge_html("Busy",g.busy10,1000,"${dec(g.busy10)}%","gpu")}")
@@ -370,7 +376,7 @@ priv fn side_html(u: Ui,s: Scene,f: Frame,now: Frame) -> str {
                 }
                 if ready { out.push(list_html("Video memory by app",o.members,"memory",f.cores)) }
             },
-            "organ:disk" => {
+            "vital:disk" => {
                 out.push(head_html("Disks","","disk"))
                 for d in f.disks { if !layered(d.name) { out.push(gauge_html(d.name,d.busy10,1000,"${percent(d.busy10)} busy, ${speed(d.first)} read, ${speed(d.second)} written","disk")) } }
                 if !f.mounts.is_empty() { out.push("<h3>Space</h3>") }
@@ -413,10 +419,10 @@ priv fn side_html(u: Ui,s: Scene,f: Frame,now: Frame) -> str {
 priv fn ago(ms: u64) -> str { if ms < 1000 { "just now" } else { "${age(ms/1000)} ago" } }
 priv fn top_html(u: Ui,level: u64) -> str {
     let out = ""
-    if u.lost { out.push("<span class='pill l3'>Connection lost. Trying again</span>") }
-    else if u.at != 0 { out.push("<span class='pill past'><time data-t='${u.at}'></time> ${ago(sub(u.now,u.at))}</span><button class='go' data-do='live'>Back to live</button>") }
-    else { out.push("<button class='pill l$level' data-do='close'>${match level { 0 => "Healthy", 1 => "Healthy, with a note", 2 => "Slowed down", _ => "Needs attention" }}</button>") }
-    if !u.owner && u.now != 0 { out.push("<span class='pill'>${if u.control { "Paired" } else { "View only" }}</span>") }
+    if u.lost { out.push("<span class='l3'>Connection lost. Trying again</span>") }
+    else if u.at != 0 { out.push("<span><time data-t='${u.at}'></time> ${ago(sub(u.now,u.at))}</span><button class='go' data-do='live'>Back to live</button>") }
+    else { out.push("<button class='l$level' data-do='close'>${match level { 0 => "Healthy", 1 => "Healthy, with a note", 2 => "Slowed down", _ => "Needs attention" }}</button>") }
+    if !u.owner && u.now != 0 { out.push("<span>${if u.control { "Paired" } else { "View only" }}</span>") }
     out
 }
 priv fn theme_css(i: u64) -> str {
@@ -443,19 +449,21 @@ priv fn range_html(u: Ui,r: RangeReport,f: Frame) -> str {
     if u.sel_a == 0 { return "" }
     if r.from != u.sel_a || r.average.len() < LANES { return "<p class='note'>Adding it up…</p>" }
     let cores = std.num.max(1,f.cores)
-    let out = "<header><h2>Who was responsible</h2><p><time data-t='${r.from}'></time> to <time data-t='${r.to}'></time>, ${if r.to-r.from < 10000 { "${dec((r.to-r.from)/100)} s" } else { age((r.to-r.from)/1000) }}. Compared with the same length just before.</p><button data-do='fill'>Zoom to it</button><button class='x' data-do='unselect' aria-label='Close'>×</button></header><div class='sums'>"
+    // Nothing can be new or higher than before when nothing was recorded before.
+    let known = sub(r.from,r.to-r.from) >= u.first
+    let out = "<header><h2>Who was responsible</h2><p><time data-t='${r.from}'></time> to <time data-t='${r.to}'></time>, ${if r.to-r.from < 10000 { "${dec((r.to-r.from)/100)} s" } else { age((r.to-r.from)/1000) }}${if known { ". Compared with the same length just before." } else { "" }}</p><button data-do='fill'>Zoom to it</button><button class='x' data-do='unselect' aria-label='Close'>×</button></header><div class='sums'>"
     let names = ["Processor","Memory","GPU","Disk","Network"]
     let inks = ["cpu","mem","gpu","disk","net"]
     for k in 0..LANES {
         if k == 2 && f.gpus.is_empty() { continue }
-        out.push("<div style='--c:var(--${inks[k]})'><small>${names[k]}</small><b>${if k < 3 { "${dec(r.average[k])}%" } else { speed(r.average[k]) }}</b><small>highest ${if k < 3 { "${dec(r.peak[k])}%" } else { speed(r.peak[k]) }}${change_text(r.average[k],r.before[k],if k < 3 { 30 } else { 200000 })}</small></div>")
+        out.push("<div style='--c:var(--${inks[k]})'><small>${names[k]}</small><b>${if k < 3 { "${dec(r.average[k])}%" } else { speed(r.average[k]) }}</b><small>highest ${if k < 3 { "${dec(r.peak[k])}%" } else { speed(r.peak[k]) }}${if known { change_text(r.average[k],r.before[k],if k < 3 { 30 } else { 200000 }) } else { "" }}</small></div>")
     }
     out.push("</div>")
     if r.apps.is_empty() { out.push("<p class='note'>No app did anything measurable.</p>"); return out }
     out.push("<table class='blame'><thead><tr><th>App</th><th>CPU, average</th><th>Highest</th><th>Before</th><th>Memory</th><th>Network</th></tr></thead><tbody>")
     for i in 0..std.num.min(12,r.apps.len()) {
         let a = r.apps[i]
-        out.push("<tr data-do='show:app:${esc(a.app)}'><td><b>${esc(a.app)}</b></td><td class='meter'><span style='--v:${scale(a.cpu10,r.apps[0].cpu10)};--c:var(--cpu)'></span>${whole(a.cpu10,cores)}</td><td>${whole(a.peak10,cores)}</td><td>${whole(a.was10,cores)} ${change_text(a.cpu10,a.was10,cores*5)}</td><td>${if a.memory == 0 { "<i>·</i>" } else { units(a.memory) }}</td><td>${if a.network == 0 { "<i>·</i>" } else { units(a.network) }}</td></tr>")
+        out.push("<tr data-do='show:app:${esc(a.app)}'><td><b>${esc(a.app)}</b></td><td class='meter'><span style='--v:${scale(a.cpu10,r.apps[0].cpu10)};--c:var(--cpu)'></span>${whole(a.cpu10,cores)}</td><td>${whole(a.peak10,cores)}</td><td>${if known { "${whole(a.was10,cores)} ${change_text(a.cpu10,a.was10,cores*5)}" } else { "<i>·</i>" }}</td><td>${if a.memory == 0 { "<i>·</i>" } else { units(a.memory) }}</td><td>${if a.network == 0 { "<i>·</i>" } else { units(a.network) }}</td></tr>")
     }
     out.push("</tbody></table>")
     out

@@ -81,7 +81,6 @@ priv fn scene(mut v: Server,query: Map<str,str>,control: bool) -> Scene needs { 
     let cells = cells_of(v.frames[pos],v.s)
     let f = v.frames[pos]
     cells.sort_by { a,b => weight(b,f).cmp(weight(a,f)) }
-    out.cells = cells.slice(0,std.num.min(18,cells.len()))
 
     v.s.pos = pos
     v.s.sort = 0
@@ -122,11 +121,10 @@ priv fn older(v: Server,t: u64,text: str,sort: str,open: str) -> Scene {
         let c = share_cell(x)
         if text.is_empty() || std.text.ascii_lower_str(c.name).contains(text) { out.lines.push(cell_line(c)) }
         if "app:${c.name}" == open { out.open = Open { id: open.clone(), title: c.name.clone(), facts: [fact("Processor",cores_text(c.cpu10)),fact("Memory",units(c.memory))] } }
-        out.cells.push(move c)
     }
     if out.open.id.is_empty() && !open.is_empty() {
-        out.open = Open { id: open.clone(), gone: !open.starts_with("organ:") }
-        if open.starts_with("organ:") { out.open.members = out.lines.clone(); sort_lines(mut out.open.members,if open == "organ:mem" { "memory" } else if open == "organ:net" { "traffic" } else { "cpu" }) }
+        out.open = Open { id: open.clone(), gone: !open.starts_with("vital:") }
+        if open.starts_with("vital:") { out.open.members = out.lines.clone(); sort_lines(mut out.open.members,if open == "vital:mem" { "memory" } else if open == "vital:net" { "traffic" } else { "cpu" }) }
     }
     sort_lines(mut out.lines,sort)
     out.total = out.lines.len()
@@ -138,16 +136,16 @@ priv fn cores_text(cpu10: u64) -> str { "${dec(cpu10)}% of a core" }
 priv fn opened(mut v: Server,id: str,cells: Vec<Cell>,control: bool,live: bool) -> Open needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     let out = Open { id: id.clone() }
     let pos = v.s.pos
-    if id.starts_with("organ:") {
-        let key = match id { "organ:mem" => "memory", "organ:net" => "traffic", _ => "cpu" }
-        if id == "organ:disk" {
+    if id.starts_with("vital:") {
+        let key = match id { "vital:mem" => "memory", "vital:net" => "traffic", _ => "cpu" }
+        if id == "vital:disk" {
             for u in v.frames[units_at(v.frames,pos)].units { if u.read+u.write > 0 { out.members.push(Line { id: "unit:${u.id}", name: terminal.sanitize(u.name), note: u.kind.clone(), cpu10: u.cpu10, memory: u.memory, a: u.read, b: u.write }) } }
             key = "traffic"
-        } else if id == "organ:gpu" {
+        } else if id == "vital:gpu" {
             for c in cells { if c.gpu > 0 { let l = cell_line(c); l.memory = c.gpu; out.members.push(move l) } }
             key = "memory"
         } else {
-            for c in cells { if id != "organ:net" || c.down+c.up > 0 { out.members.push(cell_line(c)) } }
+            for c in cells { if id != "vital:net" || c.down+c.up > 0 { out.members.push(cell_line(c)) } }
         }
         sort_lines(mut out.members,key)
         out.members.truncate(std.num.min(12,out.members.len()))

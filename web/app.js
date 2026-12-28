@@ -36,7 +36,7 @@ function text(call, ...args) {
 const none = new Uint8Array(0)
 let ui = null, uiBytes = none, scene = none, beat = none, range = none, vitals = null
 const setUi = t => { ui = JSON.parse(t); uiBytes = packer.encode(t) }
-const save = () => { try { localStorage.systole = JSON.stringify({ ...ui, query: '', open: '', slots: [] }) } catch {} }
+const save = () => { try { localStorage.systole = JSON.stringify({ ...ui, query: '', open: '' }) } catch {} }
 
 function act(what) {
   if (!ui) return
@@ -86,8 +86,6 @@ function render() {
     morph($(id), t.content)
   }
   if (shown.theme !== parts['@theme']) $('theme').textContent = shown.theme = parts['@theme']
-  goal = f32('goal', 140)
-  wasm.web_model(...put('ui', uiBytes), ...put('scene', scene), ...put('beat', beat), ...goal)
   load(parts['@scene'], parts['@range'])
 }
 
@@ -121,7 +119,7 @@ function connect() {
     const { at, open, from, to, follow } = ui ?? {}
     setUi(text('web_begin', put('hello', packer.encode(e.data)), put('saved', packer.encode(saved))))
     if (at !== undefined) setUi(JSON.stringify({ ...ui, at, open, from, to, follow }))
-    size()
+    dirty = moved = true
   })
   live.addEventListener('beat', e => {
     beat = packer.encode(e.data)
@@ -163,7 +161,7 @@ async function history() {
   loading = false
 }
 
-// Canvas strokes, as laid out in body.blood.
+// Canvas strokes, as laid out in chart.blood.
 const inks = new Map()
 function ink(c, a) {
   const k = c * 256 + Math.round(a * 255)
@@ -172,62 +170,40 @@ function ink(c, a) {
   return s
 }
 function paint(g, v, words) {
-  const clear = c => ink(c, 0)
   for (let i = 0; i < v.length;) switch (v[i++]) {
     case 1: g.beginPath(); break
     case 2: g.moveTo(v[i++], v[i++]); break
     case 3: g.lineTo(v[i++], v[i++]); break
-    case 4: g.bezierCurveTo(v[i++], v[i++], v[i++], v[i++], v[i++], v[i++]); break
-    case 5: g.closePath(); break
-    case 6: g.strokeStyle = ink(v[i++], v[i++]); g.lineWidth = v[i++]; g.stroke(); break
-    case 7: g.fillStyle = ink(v[i++], v[i++]); g.fill(); break
-    case 8: { const x = v[i++], y = v[i++], r = Math.max(0, v[i++]); g.moveTo(x + r, y); g.arc(x, y, r, 0, 7); break }
-    case 9: {
+    case 4: g.closePath(); break
+    case 5: g.strokeStyle = ink(v[i++], v[i++]); g.lineWidth = v[i++]; g.stroke(); break
+    case 6: g.fillStyle = ink(v[i++], v[i++]); g.fill(); break
+    case 7: { const x = v[i++], y = v[i++], r = Math.max(0, v[i++]); g.moveTo(x + r, y); g.arc(x, y, r, 0, 7); break }
+    case 8: {
       const x = v[i++], y = v[i++], s = v[i++]
       g.fillStyle = ink(v[i++], 1)
       g.textAlign = ['left', 'center', 'right'][v[i++]]
-      g.font = `${v[i++] ? 600 : 400} ${s}px ${face}`
+      g.font = `${v[i++] ? 700 : 400} ${s}px ${face}`
       g.fillText(words[v[i++]], x, y)
       break
     }
-    case 10: g.save(); g.clip(); break
-    case 11: g.restore(); break
-    case 12: {
-      const x = v[i++], y = v[i++], r = v[i++], c = v[i++], a = v[i++], f = g.createRadialGradient(x, y, 0, x, y, r)
-      f.addColorStop(0, ink(c, a)); f.addColorStop(.45, ink(c, a * .38)); f.addColorStop(1, clear(c))
-      g.fillStyle = f; g.fillRect(x - r, y - r, r * 2, r * 2)
-      break
-    }
-    case 14: { const x = v[i++], y = v[i++], r = v[i++], from = v[i++], to = v[i++]; g.moveTo(x + r * Math.cos(from), y + r * Math.sin(from)); g.arc(x, y, r, from, to); break }
-    case 16: { const c = v[i++], y0 = v[i++], a0 = v[i++], y1 = v[i++], a1 = v[i++], f = g.createLinearGradient(0, y0, 0, y1); f.addColorStop(0, ink(c, a0)); f.addColorStop(1, ink(c, a1)); g.fillStyle = f; g.fill(); break }
     default: throw Error('unknown stroke')
   }
 }
 const face = getComputedStyle(document.body).fontFamily
-const map = $('map'), chart = $('chart')
+const chart = $('chart')
 function fit(c) {
   const d = Math.min(2, devicePixelRatio || 1), w = Math.round(c.clientWidth * d), h = Math.round(c.clientHeight * d)
   if (c.width !== w || c.height !== h) { c.width = w; c.height = h }
   const g = c.getContext('2d')
   g.setTransform(d, 0, 0, d, 0, 0)
   g.clearRect(0, 0, w, h)
-  g.lineJoin = g.lineCap = c === map ? 'round' : 'butt'
-  if (c === chart) g.lineJoin = 'round'
+  g.lineJoin = 'round'
   return g
 }
-function size() { act(`size:${map.clientWidth}:${map.clientHeight}`) }
 
-let dirty = false, moved = false, goal = null, hover = 0, last = 0, seen = true, gpu = true
+let dirty = false, moved = false, last = 0, gpu = true
 let from = 0, to = 0, cursor = -1, drag = null
 const calm = matchMedia('(prefers-reduced-motion: reduce)')
-f32('now', 140); f32('phase', 32)
-view32([pool.get('now').at, 140]).fill(0); view32([pool.get('phase').at, 32]).fill(0)
-function drawBody(dt, t) {
-  const now = [pool.get('now').at, 140], phase = [pool.get('phase').at, 32]
-  wasm.web_ease(...now, ...goal, ...phase, dt)
-  const out = f32('strokes', 60000), n = wasm.web_body(...now, ...phase, map.clientWidth, map.clientHeight, ui.theme, hover, calm.matches ? 0 : t, ...out) >>> 0
-  paint(fit(map), view32([out[0], n]), [])
-}
 function drawChart() {
   const w = chart.clientWidth, h = chart.clientHeight
   const look = new Float64Array([from, to, drag?.on ? -1 : cursor, drag?.on ? drag.a : -1, drag?.on ? drag.b : -1, ui.at, ui.sel_a, ui.sel_b])
@@ -242,8 +218,6 @@ function tick(ms) {
   if (!ui) return
   const dt = Math.min(.1, (ms - last) / 1000)
   if (dirty) { dirty = false; render() }
-  if (goal && seen && (!calm.matches || ms - last > 900 || moved)) drawBody(calm.matches ? 1 : dt, ms / 1000)
-  else if (calm.matches && !moved) return
   last = ms
   history()
   // The window glides to where it should be.
@@ -276,11 +250,6 @@ addEventListener('keydown', e => {
   if (e.key === 'Escape' && $('pick').open) return $('pick').open = false
   if (['Escape', ' ', 'ArrowLeft', 'ArrowRight'].includes(e.key)) { if (e.key !== 'Escape') e.preventDefault(); act('key:' + e.key) }
 })
-const spot = e => { const r = map.getBoundingClientRect(); return goal ? wasm.web_hit(pool.get('now').at, 140, r.width, r.height, e.clientX - r.left, e.clientY - r.top) >>> 0 : 0 }
-map.addEventListener('pointermove', e => { hover = spot(e); map.style.cursor = hover ? 'pointer' : '' })
-map.addEventListener('pointerleave', () => hover = 0)
-map.addEventListener('click', e => { const i = spot(e); if (i) act('open:' + text('web_target', put('ui', uiBytes), i)) })
-
 const across = e => { const r = chart.getBoundingClientRect(); return (e.clientX - r.left) / r.width }
 chart.addEventListener('pointerdown', e => {
   if (e.button > 1) return
@@ -312,8 +281,6 @@ chart.addEventListener('wheel', e => {
   if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) act(`pan:${e.deltaX / chart.clientWidth}`)
   else act(`zoom:${Math.exp(e.deltaY * (e.deltaMode ? .05 : .0018))}:${across(e)}`)
 }, { passive: false })
-new ResizeObserver(() => { size(); moved = true }).observe(map)
 new ResizeObserver(() => moved = true).observe(chart)
-new IntersectionObserver(e => seen = e[0].isIntersecting).observe(map)
 connect()
 requestAnimationFrame(tick)

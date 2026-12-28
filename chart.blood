@@ -1,5 +1,24 @@
 namespace systole
 
+/// Drawing orders for the page's canvas: a code, then its numbers.
+priv const PEN_BEGIN: f32 = 1.0
+priv const PEN_MOVE: f32 = 2.0
+priv const PEN_LINE: f32 = 3.0
+priv const PEN_CLOSE: f32 = 4.0
+priv const PEN_STROKE: f32 = 5.0
+priv const PEN_FILL: f32 = 6.0
+priv const PEN_CIRCLE: f32 = 7.0
+priv const PEN_TEXT: f32 = 8.0
+
+priv struct Brush { priv v: Vec<f32> = [] }
+priv fn begin_path(mut b: Brush) { b.v.push(PEN_BEGIN) }
+priv fn move_to(mut b: Brush,x: f32,y: f32) { for n in [PEN_MOVE,x,y] { b.v.push(n) } }
+priv fn line_to(mut b: Brush,x: f32,y: f32) { for n in [PEN_LINE,x,y] { b.v.push(n) } }
+priv fn close_path(mut b: Brush) { b.v.push(PEN_CLOSE) }
+priv fn ink_line(mut b: Brush,c: u64,alpha: f32,width: f32) { for n in [PEN_STROKE,c.to_f32(),alpha,width] { b.v.push(n) } }
+priv fn ink_fill(mut b: Brush,c: u64,alpha: f32) { for n in [PEN_FILL,c.to_f32(),alpha] { b.v.push(n) } }
+priv fn circle(mut b: Brush,x: f32,y: f32,r: f32) { for n in [PEN_CIRCLE,x,y,r] { b.v.push(n) } }
+
 /// How the timeline is being looked at. Times are milliseconds of wall clock.
 priv struct Look {
     priv from: f64
@@ -77,7 +96,7 @@ priv fn chart_draw(rows: [f32],base: f64,l: Look) -> (Vec<f32>,Vec<str>) {
         move_to(mut b,x,0.0)
         line_to(mut b,x,l.h-FOOT)
         ink_line(mut b,p.line,0.45,1.0)
-        if x > 24.0 && x < l.w-24.0 { write(mut b,mut text,x,l.h-7.0,11.0,dim,1.0,false,clock_text(tick,l.zone,step < 60000.0)) }
+        if x > 24.0 && x < l.w-24.0 && (l.cursor < 0.0 || std.f32.abs(x-(l.cursor*l.w.to_f64()).to_f32()) > 66.0) { write(mut b,mut text,x,l.h-7.0,11.0,dim,1.0,false,clock_text(tick,l.zone,step < 60000.0)) }
         tick += step
     }
 
@@ -101,12 +120,11 @@ priv fn chart_draw(rows: [f32],base: f64,l: Look) -> (Vec<f32>,Vec<str>) {
     // A hole much wider than the usual step means the machine slept.
     let usual = if n > 1 { (rows[(n-1)*ROW]-rows[0])/(n-1).to_f32() } else { 1.0 }
     let hole = std.f32.max(2.5,usual*4.0)
-    let names = ["Processor","Memory","GPU","Disk","Network"]
     for i in 0..lanes.len() {
         let k = lanes[i]
         let color = hue(p,k)
-        let y0 = each*i.to_f32()+23.0
-        let y1 = each*(i+1).to_f32()-5.0
+        let y0 = each*i.to_f32()+18.0
+        let y1 = each*(i+1).to_f32()-1.0
         let most: f64 = 0.0
         for j in 0..n {
             let t = base+rows[j*ROW].to_f64()*1000.0
@@ -116,7 +134,7 @@ priv fn chart_draw(rows: [f32],base: f64,l: Look) -> (Vec<f32>,Vec<str>) {
         begin_path(mut b)
         move_to(mut b,0.0,y1+0.5)
         line_to(mut b,l.w,y1+0.5)
-        ink_line(mut b,p.line,0.9,1.0)
+        ink_line(mut b,p.line,1.0,1.0)
         // Peaks as a pale shape behind the average, so a short burst stays visible from far away.
         for pass in 0u64..3 {
             let col = if pass == 0 { 1+LANES+k } else { 1+k }
@@ -134,27 +152,27 @@ priv fn chart_draw(rows: [f32],base: f64,l: Look) -> (Vec<f32>,Vec<str>) {
             }
             if !open { continue }
             if pass < 2 { line_to(mut b,last,y1); close_path(mut b) }
-            if pass == 0 { ink_fill(mut b,color,0.20) }
-            if pass == 1 { ink_shade(mut b,color,y0,0.34,y1,0.10) }
-            if pass == 2 { ink_line(mut b,color,1.0,1.6) }
+            if pass == 0 { ink_fill(mut b,color,0.16) }
+            if pass == 1 { ink_fill(mut b,color,0.14) }
+            if pass == 2 { ink_line(mut b,color,1.0,1.25) }
         }
-        // Label, reading, and what the top of this lane means.
-        let show = if pointed != NONE { pointed } else if marked != NONE { marked } else { sub(n,1) }
-        write(mut b,mut text,2.0,y0-8.0,12.0,p.fg,0.0,true,names[k])
-        if n > 0 {
+        // The column beside the chart has the current reading, so only the pointer needs one here.
+        let show = if pointed != NONE { pointed } else { marked }
+        let spot = if show == NONE { -1.0f32 } else { across(l,base+rows[show*ROW].to_f64()*1000.0) }
+        if pointed != NONE {
             let v = rows[show*ROW+1+k].to_u64()
             let peak = rows[show*ROW+1+LANES+k].to_u64()
             let t = if k < 3 { "${dec(v)}%" } else { speed(v) }
             if peak > v+v/10+(if k < 3 { 10 } else { 2048 }) { t.push(", up to ${if k < 3 { "${dec(peak)}%" } else { speed(peak) }}") }
-            write(mut b,mut text,76.0,y0-8.0,12.0,p.fg,0.0,false,t)
+            let left = spot > l.w*0.6
+            write(mut b,mut text,if left { spot-8.0 } else { spot+8.0 },y0-5.0,12.0,p.fg,if left { 2.0 } else { 0.0 },true,t)
         }
-        write(mut b,mut text,l.w-2.0,y0-8.0,10.5,dim,2.0,false,if k < 3 { "100%" } else { speed(top.to_u64()) })
-        if show != NONE && (pointed != NONE || marked != NONE) {
-            let x = across(l,base+rows[show*ROW].to_f64()*1000.0)
+        if pointed == NONE || spot < l.w-70.0 { write(mut b,mut text,l.w-8.0,y0-5.0,11.0,dim,2.0,false,if k < 3 { "100%" } else { speed(top.to_u64()) }) }
+        if show != NONE {
             begin_path(mut b)
-            circle(mut b,x,level_y(y0,y1,top,rows[show*ROW+1+k]),4.0)
+            circle(mut b,spot,level_y(y0,y1,top,rows[show*ROW+1+k]),3.0)
             ink_fill(mut b,p.bg,1.0)
-            ink_line(mut b,color,1.0,2.0)
+            ink_line(mut b,color,1.0,1.5)
         }
     }
     if l.at != 0 {

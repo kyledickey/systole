@@ -77,7 +77,6 @@ pub struct Scene {
     /// False when only vitals and apps were kept.
     pub exact: bool = true
     pub frame: Frame = Frame {}
-    pub cells: Vec<Cell> = []
     pub lines: Vec<Line> = []
     pub total: u64 = 0
     pub findings: Vec<Finding> = []

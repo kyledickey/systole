@@ -11,26 +11,23 @@
 </head>
 <body>
 <header id="top">
-  <a class="logo" href="/"><svg viewBox="0 0 20 24" aria-hidden="true"><path d="M10 1C14 8 18 11 18 16a8 7.5 0 0 1-16 0C2 11 6 8 10 1Z"/></svg>systole</a>
+  <a class="logo" href="/">systole</a>
   <div id="host"></div>
   <div id="state" aria-live="polite"></div>
   <details id="pick"><summary>Theme</summary><div id="themes"></div></details>
 </header>
 <main>
-  <section id="body" aria-label="Body map">
-    <canvas id="map" role="img" aria-label="This machine drawn as a body. The labels over it carry the same readings."></canvas>
-    <div id="labels"></div>
-  </section>
-  <aside id="side" aria-label="Details"></aside>
   <section id="time" aria-label="Timeline">
-    <div class="bar"><h2>Timeline</h2><p>Click to go back in time. Drag to ask what was responsible. Scroll to zoom.</p><div id="windows"></div></div>
+    <div class="bar"><p>Click to go back in time. Drag to ask what was responsible. Scroll to zoom.</p><div id="windows"></div></div>
+    <div id="vitals"></div>
     <canvas id="chart" tabindex="0" role="application" aria-label="Timeline. Left and right arrows step through time."></canvas>
-    <div id="range"></div>
   </section>
+  <section id="range" aria-label="Who was responsible"></section>
   <section id="lists" aria-label="Lists">
-    <div class="bar"><div id="tabs" role="tablist"></div><input id="query" type="search" placeholder="Search" aria-label="Search this list" autocomplete="off" spellcheck="false"></div>
+    <div class="bar"><div id="tabs" role="tablist"></div><input id="query" type="search" placeholder="Search  /" aria-label="Search this list" autocomplete="off" spellcheck="false"></div>
     <div id="table"></div>
   </section>
+  <aside id="side" aria-label="Details"></aside>
 </main>
 <div id="toast" role="status"></div>
 <noscript>This page needs JavaScript and WebAssembly.</noscript>

@@ -34,7 +34,6 @@ priv fn ui_in(b: [u8]) -> Ui { if b.len == 0 { return Ui { theme: NONE } }; std.
     let s = scene_in(scene)
     let live = frame_in(beat)
     let f = if u.at == 0 && live.total != 0 { live.clone() } else { s.frame.clone() }
-    settle(mut u,s.cells)
     let r = if range.len == 0 { RangeReport { from: 0, to: 0 } } else { std.json.decode_bytes<RangeReport>(range) ?? RangeReport { from: 0, to: 0 } }
     let level: u64 = 0
     for x in s.findings { level = std.num.max(level,x.level) }
@@ -46,7 +45,7 @@ priv fn ui_in(b: [u8]) -> Ui { if b.len == 0 { return Ui { theme: NONE } }; std.
         ("host","${esc(u.host)}<small>${esc(u.os)}</small>"),
         ("state",top_html(u,level)),
         ("themes",theme_list(u)),
-        ("labels",labels_html(u,s,f)),
+        ("vitals",vitals_html(u,s,f,live)),
         ("side",side_html(u,s,f,live)),
         ("windows",windows_html(u)),
         ("range",range_html(u,r,if live.total != 0 { live.clone() } else { f.clone() })),
@@ -56,23 +55,6 @@ priv fn ui_in(b: [u8]) -> Ui { if b.len == 0 { return Ui { theme: NONE } }; std.
     let text = ""
     for p in parts { text.push("${p.0}\x1f${p.1}\x1e") }
     hand_over(text,mut out)
-}
-@export("web_model") pub fn web_model(ui: [u8],scene: [u8],beat: [u8],mut model: [f32]) -> u32 {
-    let u = ui_in(ui)
-    let s = scene_in(scene)
-    let live = frame_in(beat)
-    body_model(u,s,if u.at == 0 && live.total != 0 { live.clone() } else { s.frame.clone() },live,mut model)
-    1
-}
-@export("web_ease") pub fn web_ease(mut now: [f32],goal: [f32],mut phase: [f32],dt: f32) { body_ease(mut now,goal,mut phase,dt) }
-@export("web_body") pub fn web_body(model: [f32],phase: [f32],w: f32,h: f32,theme: u32,hover: u32,clock: f32,mut out: [f32]) -> u32 { hand_numbers(body_draw(model,phase,w,h,theme.to_u64(),hover.to_u64(),clock),mut out) }
-@export("web_hit") pub fn web_hit(model: [f32],w: f32,h: f32,x: f32,y: f32) -> u32 { body_hit(model,w,h,x,y).to_u32() }
-/// What a spot on the body opens, as an argument for `open`.
-@export("web_target") pub fn web_target(ui: [u8],spot: u32,mut out: [u8]) -> u32 {
-    let i = spot.to_u64()
-    if i < 10 { return hand_over(organ_name(i),mut out) }
-    let u = ui_in(ui)
-    if i-10 < u.slots.len() { hand_over("app:${u.slots[i-10]}",mut out) } else { 0 }
 }
 /// The timeline. `view` is from, to, pointer, drag start, drag end, then the shown moment and the chosen range.
 @export("web_chart") pub fn web_chart(rows: [f32],base: f64,view: [f64],w: f32,h: f32,theme: u32,zone: i32,gpu: u32,mut out: [f32],mut words: [u8]) -> u32 {

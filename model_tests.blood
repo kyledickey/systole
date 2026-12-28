@@ -447,17 +447,9 @@ test "the page keeps its window inside what was recorded" {
 }
 test "names from other programs cannot become markup" {
     let bad = "<img src=x onerror='a'>&\""
-    let u = Ui { open: "app:$bad", slots: [bad.clone()], at: 0 }
-    let s = Scene { t: 1, cells: [Cell { name: bad.clone(), n: 1 }], lines: [Line { id: "app:$bad", name: bad.clone(), note: bad.clone() }], open: Open { id: "app:$bad", title: bad.clone(), note: bad.clone(), logs: [bad.clone()], facts: [fact("x",bad)], buttons: ["end"] } }
-    for t in [table_html(u,s),side_html(u,s,Frame {},Frame {}),labels_html(u,s,Frame {})] { assert !t.contains("<img") && !t.contains("onerror='") }
-}
-test "apps keep their place on the body while they matter" {
-    let u = Ui {}
-    settle(mut u,[Cell { name: "a" },Cell { name: "b" }])
-    settle(mut u,[Cell { name: "b" },Cell { name: "c" },Cell { name: "a" }])
-    assert u.slots[0] == "a" && u.slots[1] == "b" && u.slots[2] == "c"
-    settle(mut u,[Cell { name: "d" },Cell { name: "c" }])
-    assert u.slots[0] == "d" && u.slots[2] == "c"
+    let u = Ui { open: "app:$bad", at: 0 }
+    let s = Scene { t: 1, lines: [Line { id: "app:$bad", name: bad.clone(), note: bad.clone() }], open: Open { id: "app:$bad", title: bad.clone(), note: bad.clone(), logs: [bad.clone()], facts: [fact("x",bad)], buttons: ["end"] } }
+    for t in [table_html(u,s),side_html(u,s,Frame {},Frame {}),vitals_html(u,s,Frame {},Frame {})] { assert !t.contains("<img") && !t.contains("onerror='") }
 }
 test "requests are read whole, and doubtful ones refused" {
     let read_it: fn(str) -> (Request,u64) = { t => parse_request(std.bytes.Bytes.from_vec(std.bytes.of_str(t))) }
@@ -480,10 +472,14 @@ test "only this machine's own names open the server" {
     assert role_of(v,r,true) == OWNER && role_of(v,r,false) == NOBODY
 }
 
-test "older moments keep every organ the machine has" {
-    let now = Frame { gpus: [Gpu { name: "g" }], disks: [Counter { name: "nvme0n1", a: 0, b: 0 },Counter { name: "nvme1n1", a: 0, b: 0 },Counter { name: "dm-0", a: 0, b: 0 }] }
-    let m = Vec.filled<f32>(M_SIZE,0.0)
-    body_model(Ui {},Scene { exact: false },Frame { vitals: [100,200,0,4000000,0] },now,mut m.items.slice_mut(0,M_SIZE))
-    assert m[M_DISKS] == 2.0 && m[M_HASGPU] == 1.0
-    assert m[M_DISK] > 0.0 && m[M_DISK+3] == m[M_DISK]
+test "a stretch is only compared with time that was recorded" {
+    let r = RangeReport { from: 5000, to: 8000, average: [500,500,0,0,0], peak: [500,500,0,0,0], before: [0,0,0,0,0] }
+    assert !range_html(Ui { first: 4000, sel_a: 5000, sel_b: 8000 },r,Frame {}).contains("new")
+    assert range_html(Ui { first: 1000, sel_a: 5000, sel_b: 8000 },r,Frame {}).contains("new")
+}
+test "older moments keep every lane the machine has" {
+    let old = Frame { vitals: [100,200,0,4000000,0] }
+    let count: fn(Frame) -> u64 = { now => vitals_html(Ui { at: 5 },Scene { exact: false },Frame { vitals: [100,200,0,4000000,0] },now).split("<button").len()-1 }
+    assert count(Frame { gpus: [Gpu { name: "g" }] }) == 5 && count(Frame {}) == 4
+    assert !vitals_html(Ui { at: 5 },Scene { exact: false },old,Frame {}).contains("read,")
 }
