@@ -171,7 +171,8 @@ priv fn verdict(pen: Pen, frames: Vec<Frame>, brief: bool) -> str {
 priv fn status_text(pen: Pen, frames: Vec<Frame>, s: State) -> str {
     let p = shades(0)
     let f = frames[frames.len()-1]
-    let out = "${strong(pen, if s.host.is_empty() { "this machine" } else { s.host })}  ${quiet(pen, "${s.os}   up ${age(f.uptime)}   ${f.count} processes")}\n\n"
+    let known = if f.uptime == 0 { "" } else { "${s.os}   up ${age(f.uptime)}   " }
+    let out = "${strong(pen, if s.host.is_empty() { "this machine" } else { s.host })}  ${quiet(pen, "$known${f.count} processes")}\n\n"
     let heat = if f.cpu_temp10 > 0 { "   ${f.cpu_temp10/10}°C" } else { "" }
     out.push("cpu      ${meter(pen, metric(f, 0), 1000, 20, p.cpu)} ${pad(percent(metric(f, 0)), 5)}   ${f.cores} threads$heat${if f.load.is_empty() { "" } else { "   load ${f.load}" }}\n")
     out.push("memory   ${meter(pen, metric(f, 1), 1000, 20, p.mem)} ${pad(percent(metric(f, 1)), 5)}   ${units(sub(f.total, f.available))} of ${units(f.total)}${if f.swap > 0 { "   ${units(sub(f.swap, f.swap_free))} swapped" } else { "" }}\n")
@@ -182,7 +183,10 @@ priv fn status_text(pen: Pen, frames: Vec<Frame>, s: State) -> str {
         let used = rate(m.used, m.total, 1000)
         out.push("disk     ${meter(pen, used, 1000, 20, p.disk)} ${pad(percent(used), 5)}   ${units(sub(m.total, m.used))} free on ${terminal.sanitize(m.path)}\n")
     }
-    out.push("\nreading ${units(traffic(f.disks, false))}/s   writing ${units(traffic(f.disks, true))}/s   down ${units(traffic(f.networks, false))}/s   up ${units(traffic(f.networks, true))}/s\n\n")
+    if !f.disks.is_empty() || !f.networks.is_empty() {
+        out.push("\nreading ${units(traffic(f.disks, false))}/s   writing ${units(traffic(f.disks, true))}/s   down ${units(traffic(f.networks, false))}/s   up ${units(traffic(f.networks, true))}/s\n")
+    }
+    out.push("\n")
     out.push(top_text(pen, f, s, "", "cpu", 5))
     out.push("\n")
     out.push(verdict(pen, frames, true))

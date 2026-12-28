@@ -8,6 +8,9 @@ priv fn darwin() -> Frame needs { Native } {
         let _ = Native.sysctl(c"hw.memsize", mut f.total, mut size, 0, 0)
         size = 8
         let _ = Native.sysctl(c"hw.logicalcpu", mut f.cores, mut size, 0, 0)
+        // Processor time comes in ticks of the hardware clock: nanoseconds on Intel, 24 MHz on Apple silicon.
+        size = 8
+        let _ = Native.sysctl(c"hw.tbfrequency", mut f.hz, mut size, 0, 0)
         let data = Vec.filled<u32>(64, 0)
         let n: u32 = 4
         if Native.stats(host, 3, mut data.items.slice_mut(0, 64), mut n) == 0 {
@@ -23,7 +26,7 @@ priv fn darwin() -> Frame needs { Native } {
         if bytes > 0 {
             for i in 0..(bytes/4).to_u64() {
                 let pid = ids[i]
-                if pid <= 0 || Native.info(pid, 2, 0, mut info.items.slice_mut(0, 256), 256) < 168 { continue }
+                if pid <= 0 || Native.info(pid, 2, 0, mut info.items.slice_mut(0, 256), 256) < 232 { continue }
                 let b = info.view_of()
                 let off: u64 = if b[64] == 0 { 48 } else { 64 }
                 let end = off
@@ -36,6 +39,7 @@ priv fn darwin() -> Frame needs { Native } {
                     start: std.bytes.load_u64_le(b, 120)*1000000+std.bytes.load_u64_le(b, 128),
                     rss: std.bytes.load_u64_le(b, 144),
                     ticks: std.bytes.load_u64_le(b, 152)+std.bytes.load_u64_le(b, 160),
+                    threads: std.bytes.load_u32_le(b, 220).to_u64(),
                 })
             }
         }
