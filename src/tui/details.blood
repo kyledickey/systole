@@ -239,13 +239,14 @@ priv fn pane_cpu(mut g: terminal.Grid, f: Frame, s: State, x: u64, top: u64, w: 
     put(mut g, x, y, w, "load      ${f.load}     ${f.running} runnable", p.dim)
     y += 2
     let rows = sub(end, y+1)
-    if rows == 0 || f.cores == 0 { return }
-    let cols = std.num.clamp((f.cores+rows-1)/rows, 1, std.num.max(1, w/14))
+    let n = std.num.min(f.cores, sub(f.cpu.len(), 1))
+    if rows == 0 || n == 0 { return }
+    let cols = std.num.clamp((n+rows-1)/rows, 1, std.num.max(1, w/14))
     // Two columns read better than one long one even when there is height to spare.
-    if cols == 1 && f.cores > 8 { cols = 2 }
-    let lines = (f.cores+cols-1)/cols
+    if cols == 1 && n > 8 { cols = 2 }
+    let lines = (n+cols-1)/cols
     let each = (w+2)/cols
-    for i in 0..f.cores {
+    for i in 0..n {
         let line = y+i%lines
         if line >= end || i/lines >= cols { continue }
         let at = x+i/lines*each

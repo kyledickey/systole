@@ -204,10 +204,12 @@ priv fn facts(f: Frame, k: u64, s: State) -> Vec<str> {
 
 priv fn cores(mut g: terminal.Grid, x: u64, y: u64, w: u64, f: Frame, p: Ink) {
     let blocks = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
-    let n = std.num.min(f.cores, w)
+    // Some systems and older recordings only know the processor as a whole.
+    let all = std.num.min(f.cores, sub(f.cpu.len(), 1))
+    let n = std.num.min(all, w)
     for i in 0..n {
-        let from = i*f.cores/n
-        let to = std.num.max(from+1, (i+1)*f.cores/n)
+        let from = i*all/n
+        let to = std.num.max(from+1, (i+1)*all/n)
         let v: u64 = 0
         for j in from..to { v = std.num.max(v, f.cpu[j+1].first) }
         put(mut g, x+i, y, 1, blocks[std.num.min(7, v*8/1000)], mix(mix(p.bg, p.cpu, 35), p.cpu, v/7))
