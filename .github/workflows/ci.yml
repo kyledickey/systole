@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-blood
+      - name: Check, lint and test
+        run: |
+          blood check
+          blood lint
+          blood test
+      - name: The packed web page matches its sources
+        run: web/build.sh --check
+      - name: Build
+        run: blood build -o systole
+      - name: Read this machine
+        run: |
+          ./systole status
+          ./systole status --json | python3 -c 'import json, sys; f = json.load(sys.stdin); assert f["total"] > 0 and f["tasks"]'
+          ./systole doctor
+      - name: Web server access rules
+        run: tests/serve_test.py
+
+  macos:
+    name: macOS arm64 (experimental)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-blood
+      - run: blood test
+      - run: blood build -o systole
+      - name: Read this machine
+        run: |
+          ./systole status
+          ./systole top --limit 5
+          ./systole doctor
