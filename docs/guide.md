@@ -131,11 +131,23 @@ Systole runs as a normal user and never asks for more. What it may not read, it 
 services and containers from cgroup v2, and hardware readings from hwmon, batteries, AMD DRM and
 NVIDIA NVML. GPU use by process is NVIDIA only. The released binaries need glibc 2.36 or newer.
 
-**macOS** has the overall CPU, memory and the process list, checked on Apple silicon in CI. Cores,
-disks, network, sensors, services and user names are not there yet, and available memory is an
-estimate from free and inactive pages.
+**macOS** has everything too, on Apple silicon. CPU, memory, processes and sockets come from the
+kernel, disks and graphics from IOKit, power and clock speeds from IOReport, temperatures and fans from
+the system controller, and services from launchd. Some of it means something slightly different there:
 
-**Windows** has a collector for the same three, which compiles but has never been run.
+- Memory in use is counted the way Activity Monitor does it, and `systole why` warns when macOS itself
+  reports memory pressure instead of at a fixed amount.
+- Processes of other users are read through `ps` every two seconds. Their threads, files and disk use
+  stay hidden.
+- Services are launchd jobs and apps, with the helpers of each app counted towards it. Stopping one ends
+  it, and launchd may start it again. Stopped jobs are listed too, except the hundreds that belong to
+  macOS. The log is the job's own file, or else the last ten minutes of the system log.
+- Containers are measured by asking their engine: Docker Desktop, OrbStack, Colima, Rancher Desktop
+  or Podman. Set `DOCKER_HOST` to a `unix://` address to choose one yourself.
+- There is no busy percentage for disks, no memory by process for the GPU, and no "time spent waiting",
+  because macOS does not offer them.
+
+**Windows** has a collector for the overall CPU, memory and the process list, which compiles but has never been run.
 
 Missing counters appear as empty lists or zeros in the JSON output, so check `systole doctor`
-before you automate on macOS or Windows.
+before you automate on Windows.

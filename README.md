@@ -9,7 +9,7 @@
   <a href="https://github.com/kyledickey/systole/actions/workflows/ci.yml"><img src="https://github.com/kyledickey/systole/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
 
-Systole is a system monitor for Linux, with early macOS support. It shows CPU, memory, GPU, disk, network and
+Systole is a system monitor for Linux and macOS. It shows CPU, memory, GPU, disk, network and
 processes in your terminal or in a browser, and prints the same readings as text or JSON for scripts.
 
 It is a single binary, runs without root, and is written in [Blood](https://blood-lang.org).
@@ -80,11 +80,11 @@ Add `--json` to get data instead of text. `systole why` exits with 1 when it fin
 | | Linux | macOS | Windows |
 | --- | :-: | :-: | :-: |
 | CPU, memory, processes | ✓ | ✓ | untested |
-| Cores, disks, network, sensors | ✓ | | |
-| GPUs | NVIDIA, AMD | | |
-| Services, containers, traffic by app | ✓ | | |
+| Cores, disks, network, sensors | ✓ | ✓ | |
+| GPUs | NVIDIA, AMD | Apple silicon | |
+| Services, containers, traffic by app | ✓ | ✓ | |
 
-Linux is complete. macOS is early, and there is no Windows release yet.
+Linux and macOS have everything. There is no Windows release yet.
 [Details](docs/guide.md#platforms)
 
 ## More

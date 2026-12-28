@@ -27,7 +27,9 @@ and then build as usual. CI runs `web/build.sh --check` and fails when it was fo
 ```sh
 blood check && blood lint && blood test
 web/build.sh --check
-tests/serve_test.py        # needs a built ./systole, Linux only
+tests/serve_test.py        # needs a built ./systole
+tests/dashboard_test.py    # the same, opens the dashboard and visits every pane
+tests/engine_test.py       # the same, with a made-up container engine
 ```
 
 ## Releasing
