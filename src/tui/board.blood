@@ -172,12 +172,12 @@ priv fn facts(f: Frame, k: u64, s: State) -> Vec<str> {
             "${units(sub(f.total, f.available))} of ${units(f.total)}",
             "cache ${units(f.cached)}",
             "swap  ${units(sub(f.swap, f.swap_free))}",
-            "dirty ${units(f.dirty)}",
+            if f.compressed > 0 { "comp. ${units(f.compressed)}" } else { "dirty ${units(f.dirty)}" },
         ]
     }
     if k == 2 {
         let g = f.gpus[0]
-        let heat = if g.watts10 > 0 { "${g.watts10/10} W  ${g.temp10/10}°C" } else { "${g.temp10/10}°C" }
+        let heat = if g.watts10 > 0 { "${power(g.watts10)}  ${g.temp10/10}°C" } else { "${g.temp10/10}°C" }
         return [
             "${units(g.used)} of ${units(g.total)}",
             move heat,
@@ -472,7 +472,7 @@ priv fn table(mut g: terminal.Grid, frames: Vec<Frame>, s: State, y: u64, w: u64
                 if user { put(mut g, user_x, line, 8, k.user, p.dim) }
             }
         }
-        if threads { right(mut g, thr_x, line, "${r.threads}", p.dim) }
+        if threads && r.threads > 0 { right(mut g, thr_x, line, "${r.threads}", p.dim) }
         if trace > 0 && busy {
             wave(
                 mut g,

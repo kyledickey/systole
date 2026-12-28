@@ -61,7 +61,7 @@ priv fn verbs() -> Vec<Verb> {
             group: "Look",
             about: "Containers and system services with their own usage",
             flags: "sort limit",
-            more: "Reads control groups, so it counts every process a service started. Linux only.",
+            more: "Counts every process a service started: by control group on Linux, by launchd job and app on macOS.",
             examples: [
                 "systole services",
                 "systole services postgres",

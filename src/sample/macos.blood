@@ -1,0 +1,418 @@
+namespace systole
+
+priv fn c_text(t: str) -> Vec<u8> {
+    let b = std.bytes.of_str(t)
+    b.push(0)
+    b
+}
+/// The text in a fixed field, which ends at the first zero byte.
+priv fn field_text(b: [u8], from: u64, to: u64) -> str {
+    let end = from
+    while end < to && end < b.len && b[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(b[from..end])
+}
+priv fn sysctl_bytes(name: str) -> Vec<u8> needs { Native } {
+    if std.os.target_os() != 1u8 { return [] }
+    let out = Vec.filled<u8>(256, 0)
+    let size: u64 = 256
+    if Native.named(c_text(name).view_of(), mut out.items.slice_mut(0, 256), mut size, 0, 0) != 0 { return [] }
+    out.truncate(std.num.min(size, 256))
+    out
+}
+priv fn sysctl_text(name: str) -> str needs { Native } {
+    let b = sysctl_bytes(name)
+    field_text(b.view_of(), 0, b.len())
+}
+priv fn sysctl_num(name: str) -> u64 needs { Native } {
+    let b = sysctl_bytes(name)
+    if b.len() == 8 { std.bytes.load_u64_le(b.view_of(), 0) }
+    else if b.len() == 4 { std.bytes.load_u32_le(b.view_of(), 0).to_u64() }
+    else { 0 }
+}
+
+/// Load averages, stored as whole numbers of 1/scale.
+priv fn parse_load(b: [u8]) -> str {
+    if b.len < 24 { return "" }
+    let scale = std.num.max(1, std.bytes.load_u64_le(b, 16))
+    let out: Vec<str> = []
+    for i in 0..3 {
+        let v = std.bytes.load_u32_le(b, i*4).to_u64()*100/scale
+        out.push("${v/100}.${v/10%10}${v%10}")
+    }
+    std.text.join(out, "  ")
+}
+/// The routing socket's list of interfaces. Ones that never carried anything are left out, and there are many.
+priv fn parse_interfaces(b: [u8]) -> Vec<Counter> {
+    let out: Vec<Counter> = []
+    let o: u64 = 0
+    while o+4 <= b.len {
+        let size = std.bytes.load_u16_le(b, o).to_u64()
+        if size < 4 || o+size > b.len { break }
+        if b[o+3] == 18 && size > 168 {
+            let end = std.num.min(o+size, o+168+b[o+165].to_u64())
+            let name = field_text(b, o+168, end)
+            let down = std.bytes.load_u64_le(b, o+96)
+            let up = std.bytes.load_u64_le(b, o+104)
+            if !name.starts_with("lo") && down+up > 0 { out.push(Counter { name, a: down, b: up }) }
+        }
+        o += size
+    }
+    out
+}
+priv fn interfaces() -> Vec<Counter> needs { Native } {
+    if std.os.target_os() != 1u8 { return [] }
+    let key: Vec<i32> = [4, 17, 0, 0, 6, 0]
+    let room: u64 = 65536
+    while room <= 4194304 {
+        let data = Vec.filled<u8>(room, 0)
+        let size = room
+        if Native.numbered(key.view_of(), 6, mut data.items.slice_mut(0, room), mut size, 0, 0) == 0 {
+            return parse_interfaces(data.view_of()[0..std.num.min(size, room)])
+        }
+        room *= 4
+    }
+    []
+}
+
+priv fn processors(mut f: Frame, host: u32) needs { Native } {
+    if std.os.target_os() != 1u8 { return }
+    let cores: u32 = 0
+    let at: u64 = 0
+    let count: u32 = 0
+    if Native.lanes(host, 2, mut cores, mut at, mut count) != 0 || at == 0 { return }
+    let size = count.to_u64()*4
+    let raw = Vec.filled<u8>(size, 0)
+    let _ = Native.copy(mut raw.items.slice_mut(0, size), at, size)
+    let _ = Native.unmap(Native.own_task(), at, size)
+    f.cores = std.num.min(cores.to_u64(), size/16)
+    let user: u64 = 0
+    let system: u64 = 0
+    let idle: u64 = 0
+    f.cpu.push(Counter { name: "cpu", a: 0, b: 0 })
+    for i in 0..f.cores {
+        let b = raw.view_of()
+        let u = std.bytes.load_u32_le(b, i*16).to_u64()+std.bytes.load_u32_le(b, i*16+12).to_u64()
+        let k = std.bytes.load_u32_le(b, i*16+4).to_u64()
+        let z = std.bytes.load_u32_le(b, i*16+8).to_u64()
+        f.cpu.push(Counter { name: "cpu$i", a: u+k, b: z })
+        user += u
+        system += k
+        idle += z
+    }
+    f.cpu[0].a = user+system
+    f.cpu[0].b = idle
+    f.modes = [
+        Counter { name: "user", a: user, b: system+idle },
+        Counter { name: "system", a: system, b: user+idle },
+    ]
+}
+/// Counts the way Activity Monitor does: files kept in memory are available, compressed memory is not.
+priv fn memory_of(mut f: Frame, host: u32) needs { Native } {
+    if std.os.target_os() != 1u8 { return }
+    f.total = sysctl_num("hw.memsize")
+    let v = Vec.filled<u32>(64, 0)
+    let n: u32 = 64
+    if Native.vm(host, 4, mut v.items.slice_mut(0, 64), mut n) == 0 {
+        let page = Native.page().to_u64()
+        let purgeable = v[22].to_u64()
+        f.wired = v[3].to_u64()*page
+        f.compressed = v[32].to_u64()*page
+        f.cached = (v[34].to_u64()+purgeable)*page
+        f.available = sub(f.total, sub(v[35].to_u64(), purgeable)*page+f.wired+f.compressed)
+    }
+    let swap = sysctl_bytes("vm.swapusage")
+    if swap.len() >= 24 {
+        f.swap = std.bytes.load_u64_le(swap.view_of(), 0)
+        f.swap_free = std.bytes.load_u64_le(swap.view_of(), 8)
+    }
+    f.strain = sysctl_num("kern.memorystatus_vm_pressure_level")
+}
+/// The kernel calls nearly everything runnable, so only its other two verdicts are worth repeating.
+priv fn mac_state(kernel: u32, running: bool) -> str {
+    match kernel { 4 => "T", 5 => "Z", _ => if running { "R" } else { "S" } }
+}
+/// One process from proc_bsdinfo followed by proc_taskinfo, which the kernel gives for our own processes only.
+priv fn parse_mac_task(b: [u8]) -> Task {
+    let name = field_text(b, 64, 96)
+    Task {
+        pid: std.bytes.load_u32_le(b, 12).to_u64(),
+        name: if name.is_empty() { field_text(b, 48, 64) } else { name },
+        parent: std.bytes.load_u32_le(b, 16).to_u64(),
+        start: std.bytes.load_u64_le(b, 120)*1000000+std.bytes.load_u64_le(b, 128),
+        nice: std.bytes.load_i32_le(b, 116).to_i64(),
+        rss: std.bytes.load_u64_le(b, 144),
+        ticks: std.bytes.load_u64_le(b, 152)+std.bytes.load_u64_le(b, 160),
+        threads: std.bytes.load_u32_le(b, 220).to_u64(),
+        state: mac_state(std.bytes.load_u32_le(b, 4), std.bytes.load_u32_le(b, 224) > 0),
+    }
+}
+/// One 648 byte entry of the list of all processes. It has no usage, and names stop at 16 letters.
+priv fn parse_mac_entry(b: [u8], at: u64) -> Task {
+    Task {
+        pid: std.bytes.load_u32_le(b, at+40).to_u64(),
+        name: field_text(b, at+243, at+260),
+        parent: std.bytes.load_u32_le(b, at+560).to_u64(),
+        start: std.bytes.load_u64_le(b, at)*1000000+std.bytes.load_u32_le(b, at+8).to_u64(),
+        nice: if b[at+242] > 127 { b[at+242].to_i64()-256 } else { b[at+242].to_i64() },
+        rss: 0,
+        ticks: 0,
+        state: mac_state(b[at+36].to_u32(), false),
+    }
+}
+/// Everyone's processes. `known` are the ones already read in full.
+priv fn mac_others(known: Set<u64>) -> Vec<Task> needs { Native } {
+    let out: Vec<Task> = []
+    if std.os.target_os() != 1u8 { return out }
+    let key: Vec<i32> = [1, 14, 0]
+    let room: u64 = 648*2048
+    while room <= 648*32768 {
+        let data = Vec.filled<u8>(room, 0)
+        let size = room
+        if Native.numbered(key.view_of(), 3, mut data.items.slice_mut(0, room), mut size, 0, 0) == 0 {
+            for i in 0..std.num.min(size, room)/648 {
+                let pid = std.bytes.load_u32_le(data.view_of(), i*648+40).to_u64()
+                if pid > 0 && !known.contains(pid) { out.push(parse_mac_entry(data.view_of(), i*648)) }
+            }
+            return out
+        }
+        room *= 4
+    }
+    out
+}
+priv fn darwin() -> Frame needs { Native } {
+    let f = Frame { time_ns: std.perf.now_ns() }
+    if std.os.target_os() != 1u8 { return f }
+    let host = Native.host()
+    processors(mut f, host)
+    memory_of(mut f, host)
+    let _ = Native.drop_port(Native.own_task(), host)
+    // Processor time comes in ticks of the hardware clock: nanoseconds on Intel, 24 MHz on Apple silicon.
+    f.hz = std.num.max(1, sysctl_num("hw.tbfrequency"))
+    f.uptime = Native.clock(4)/1000000000
+    f.booted = sub(Native.clock(0), Native.clock(4))/1000
+    f.load = parse_load(sysctl_bytes("vm.loadavg").view_of())
+    f.networks = interfaces()
+    f.disks = drives()
+    let ids = Vec.filled<i32>(32768, 0)
+    let bytes = Native.pids(1, 0, mut ids.items.slice_mut(0, 32768), 131072)
+    let info = Vec.filled<u8>(256, 0)
+    let known: Set<u64> = Set.new()
+    for i in 0..(std.num.max(bytes, 0)/4).to_u64() {
+        let pid = ids[i]
+        if pid <= 0 { continue }
+        if Native.info(pid, 2, 0, mut info.items.slice_mut(0, 256), 256) < 232 { continue }
+        let t = parse_mac_task(info.view_of())
+        if t.state == "R" { f.running += 1 }
+        let _ = known.insert(t.pid)
+        f.tasks.push(move t)
+    }
+    for t in move mac_others(known) { f.tasks.push(t.clone()) }
+    f.count = f.tasks.len()
+    f.cost_us = (std.perf.now_ns()-f.time_ns)/1000
+    f
+}
+
+/// A process we may not measure ourselves, as `ps` last saw it.
+@derive(Copy)
+priv struct Stranger {
+    priv start: u64 = 0
+    priv rss: u64 = 0
+    priv ticks: u64 = 0
+    priv cpu10: u64 = 0
+}
+/// Lines of pid, kilobytes and minutes:seconds.hundredths. Hands back pid, bytes and hundredths of a second.
+priv fn parse_ps(text: str) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    for line in text.lines() {
+        let w = words(line)
+        if w.len() != 3 { continue }
+        let parts = w[2].replace(".", ":").replace("-", ":").split(":")
+        if parts.len() < 3 { continue }
+        let n = parts.len()
+        let secs = num(parts[n-2])+num(parts[n-3])*60
+        if n > 3 { secs += num(parts[n-4])*3600 }
+        if n > 4 { secs += num(parts[n-5])*86400 }
+        out.push((num(w[0]), num(w[1])*1024, secs*100+num(parts[n-1])))
+    }
+    out
+}
+/// Fills in the processes of other users, WindowServer among them. macOS trusts its own `ps` with those.
+priv fn strangers(mut f: Frame, mut w: Watch) needs { std.sys.Process } {
+    if std.os.target_os() != 1u8 { return }
+    if w.eager || w.others_ns == 0 || sub(f.time_ns, w.others_ns) >= 2000000000 {
+        if ask_program(["/bin/ps", "-axo", "pid=,rss=,cputime="], 1) is .Some(done) {
+            let seen: Map<u64, (u64, u64)> = Map.new()
+            for l in parse_ps(done.stdout) { seen.insert(l.0, (l.1, l.2)) }
+            let ns = sub(f.time_ns, w.others_ns)
+            let now: Map<u64, Stranger> = Map.new()
+            for t in f.tasks {
+                if t.rss > 0 || t.ticks > 0 { continue }
+                let .Some(l) = seen.lookup(t.pid) else { continue }
+                let o = Stranger { start: t.start, rss: l.0, ticks: l.1*f.hz/100 }
+                if w.others.lookup(t.pid) is .Some(old) {
+                    if old.start == t.start && w.others_ns > 0 {
+                        o.cpu10 = rate(sub(o.ticks, old.ticks), ns, 1000000000000/f.hz)
+                    }
+                }
+                now.insert(t.pid, o)
+            }
+            w.others = move now
+            w.others_ns = f.time_ns
+        }
+    }
+    for t in mut f.tasks {
+        if t.rss > 0 || t.ticks > 0 { continue }
+        let .Some(o) = w.others.lookup(t.pid) else { continue }
+        if o.start != t.start { continue }
+        t.rss = o.rss
+        t.ticks = o.ticks
+        t.cpu10 = o.cpu10
+        t.load10 = o.cpu10
+    }
+    rank(mut f)
+}
+
+/// Every TCP socket on the machine with its owner, from the list `netstat` uses. Each socket is a run of tagged parts.
+priv fn parse_pcbs(b: [u8]) -> Vec<Socket> {
+    let out: Vec<Socket> = []
+    let s = Socket { inode: 0, uid: 0, link: Link { pid: 0, local: "", remote: "" } }
+    if b.len < 24 { return out }
+    let o: u64 = 24
+    while o+8 <= b.len {
+        let size = std.bytes.load_u32_le(b, o).to_u64()
+        if size <= 24 || o+size > b.len { break }
+        let kind = std.bytes.load_u32_le(b, o+4)
+        if kind == 16 && size >= 80 {
+            let v6 = b[o+44] & 2 != 0
+            let local = address(b, if v6 { o+64 } else { o+76 }, v6)
+            let remote = address(b, if v6 { o+48 } else { o+60 }, v6)
+            s = Socket {
+                inode: std.bytes.load_u64_le(b, o+28),
+                uid: 0,
+                loops: local == remote || remote.starts_with("127.") || remote == "[::1]",
+                link: Link {
+                    pid: 0,
+                    local: "$local:${std.bytes.load_u16_be(b, o+18)}",
+                    remote: "$remote:${std.bytes.load_u16_be(b, o+16)}",
+                },
+            }
+        }
+        if kind == 1 && size >= 76 {
+            s.uid = std.bytes.load_u32_le(b, o+64).to_u64()
+            // Some daemons connect for others and say so.
+            let asked = std.bytes.load_u32_le(b, o+72).to_u64()
+            s.link.pid = if asked > 0 { asked } else { std.bytes.load_u32_le(b, o+68).to_u64() }
+        }
+        if kind == 8 && size >= 136 {
+            for i in 0..4 {
+                s.down += std.bytes.load_u64_le(b, o+16+i*32)
+                s.up += std.bytes.load_u64_le(b, o+32+i*32)
+            }
+        }
+        // The last part of each socket.
+        if kind == 32 && size >= 140 {
+            let state = std.bytes.load_u32_le(b, o+36)
+            s.link.listening = state == 1
+            if state == 1 { s.link.remote = "" }
+            s.link.rtt_us = std.bytes.load_u32_le(b, o+136).to_u64()*1000/32
+            // Closed and time-wait sockets belong to no process any more.
+            if state != 0 && state != 10 { out.push(s.clone()) }
+        }
+        o += (size+7)/8*8
+    }
+    out
+}
+priv fn mac_sockets() -> Vec<Socket> needs { Native } {
+    if std.os.target_os() != 1u8 { return [] }
+    let room: u64 = 524288
+    while room <= 33554432 {
+        let data = Vec.filled<u8>(room, 0)
+        let size = room
+        if Native.named(
+            c_text("net.inet.tcp.pcblist_n").view_of(), mut data.items.slice_mut(0, room), mut size, 0, 0,
+        ) == 0 {
+            return parse_pcbs(data.view_of()[0..std.num.min(size, room)])
+        }
+        room *= 4
+    }
+    []
+}
+
+/// The arguments of a process: how many, the program's path, padding, then each one ending in a zero byte.
+priv fn parse_arguments(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.len < 8 { return out }
+    let left = std.bytes.load_u32_le(b, 0).to_u64()
+    let o: u64 = 4
+    while o < b.len && b[o] != 0 { o += 1 }
+    // The path is padded to eight bytes. Skipping every zero instead would also skip an empty first argument,
+    // and then show the first variable of the environment as the last argument.
+    let start = 4+(o-4)/8*8+8
+    while o < std.num.min(start, b.len) && b[o] == 0 { o += 1 }
+    while left > 0 && o < b.len {
+        let t = field_text(b, o, b.len)
+        while o < b.len && b[o] != 0 { o += 1 }
+        o += 1
+        left -= 1
+        out.push(t)
+    }
+    out
+}
+/// Name, arguments and owner of one process. `room` is lent by the caller, because the kernel wants a megabyte.
+priv fn mac_identity(t: Task, mut room: Vec<u8>) -> (str, str, u64) needs { Native } {
+    if std.os.target_os() != 1u8 { return ("", "", 0) }
+    let pid = t.pid.to_i32()
+    let n = room.len()
+    let uid: u64 = 0
+    // The short form, because it is open to everyone.
+    if Native.info(pid, 13, 0, mut room.items.slice_mut(0, 64), 64) >= 64 {
+        uid = std.bytes.load_u32_le(room.view_of(), 36).to_u64()
+    }
+    let got = Native.program(pid, mut room.items.slice_mut(0, 4096), 4096)
+    let path = if got > 0 { field_text(room.view_of(), 0, got.to_u64()) } else { "" }
+    let key: Vec<i32> = [1, 49, pid]
+    let size = n
+    let argv: Vec<str> = []
+    if Native.numbered(key.view_of(), 3, mut room.items.slice_mut(0, n), mut size, 0, 0) == 0 {
+        argv = parse_arguments(room.view_of()[0..std.num.min(size, n)])
+    }
+    let base = path[(if path.contains("/") { (std.text.rfind(path, "/") ?? 0)+1 } else { 0 })..path.len()].clone()
+    let name = if base.starts_with(t.name) { move base } else { t.name.clone() }
+    // The path says more than a bare name when there are no arguments to show.
+    let rest = if argv.len() > 1 { std.text.join(argv.slice(1, argv.len()), " ") } else { move path }
+    (name, rest, uid)
+}
+priv fn mac_user(uid: u64) -> str needs { Native } {
+    if std.os.target_os() != 1u8 { return "" }
+    let at = Native.user(uid.to_u32(), 0)
+    if at == 0 { return "$uid" }
+    let n = std.num.min(Native.length(at), 255)
+    let b = Vec.filled<u8>(256, 0)
+    let _ = Native.copy(mut b.items.slice_mut(0, n), at, n)
+    field_text(b.view_of(), 0, n)
+}
+/// Total bytes a process has read from and written to disks. None when it is not ours to see.
+priv fn disk_use(pid: u64) -> Option<(u64, u64)> needs { std.sys.Fs, Native } {
+    if std.os.target_os() == 1u8 {
+        let b = Vec.filled<u8>(512, 0)
+        if Native.usage(pid.to_i32(), 4, mut b.items.slice_mut(0, 512)) != 0 { return .None }
+        return .Some((std.bytes.load_u64_le(b.view_of(), 144), std.bytes.load_u64_le(b.view_of(), 152)))
+    }
+    let known = false
+    let got: u64 = 0
+    let put: u64 = 0
+    for line in read("/proc/$pid/io").lines() {
+        if line.starts_with("read_bytes: ") { got = num(line[12..line.len()]); known = true }
+        if line.starts_with("write_bytes: ") { put = num(line[13..line.len()]) }
+    }
+    if known { .Some((got, put)) } else { .None }
+}
+/// How many files a process has open, and the folder it works in.
+priv fn mac_files(pid: u64) -> (u64, str) needs { Native } {
+    if std.os.target_os() != 1u8 { return (0, "") }
+    let b = Vec.filled<u8>(262144, 0)
+    let n = Native.info(pid.to_i32(), 1, 0, mut b.items.slice_mut(0, 262144), 262144)
+    let files = (std.num.max(n, 0)/8).to_u64()
+    let got = Native.info(pid.to_i32(), 9, 0, mut b.items.slice_mut(0, 2352), 2352)
+    (files, if got == 2352 { field_text(b.view_of(), 152, 1176) } else { "" })
+}

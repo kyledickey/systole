@@ -1,5 +1,7 @@
 namespace systole
 
+/// Small amounts keep their decimal, or a resting GPU would read as nothing.
+priv fn power(watts10: u64) -> str { if watts10 < 100 { "${dec(watts10)} W" } else { "${watts10/10} W" } }
 priv fn dec(v: u64) -> str { "${v/10}.${v%10}" }
 priv fn units(n: u64) -> str {
     let unit = ["B", "K", "M", "G", "T", "P", "E"]

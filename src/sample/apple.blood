@@ -1,0 +1,430 @@
+namespace systole
+
+// Apple's hardware: disks, graphics, power, temperatures, fans and battery. None of it needs root.
+// Objects from CoreFoundation are plain numbers here. Whatever a "create" or "copy" call returns is dropped by hand.
+
+priv fn cf_string(t: str) -> u64 needs { Native } {
+    if std.os.target_os() != 1u8 { return 0 }
+    Native.cf_text(0, c_text(t).view_of(), 134217984)
+}
+priv fn cf_get(dict: u64, name: str) -> u64 needs { Native } {
+    if std.os.target_os() != 1u8 || dict == 0 { return 0 }
+    let key = cf_string(name)
+    if key == 0 { return 0 }
+    let v = Native.cf_find(dict, key)
+    Native.cf_drop(key)
+    v
+}
+priv fn cf_num(v: u64) -> u64 needs { Native } {
+    if std.os.target_os() != 1u8 || v == 0 { return 0 }
+    let n: i64 = 0
+    if Native.cf_number(v, 4, mut n) == 0 { return 0 }
+    std.num.max(n, 0).to_u64()
+}
+priv fn cf_str(v: u64) -> str needs { Native } {
+    if std.os.target_os() != 1u8 || v == 0 { return "" }
+    let b = Vec.filled<u8>(256, 0)
+    if Native.cf_read(v, mut b.items.slice_mut(0, 256), 256, 134217984) == 0 { return "" }
+    field_text(b.view_of(), 0, 256)
+}
+priv fn cf_release(v: u64) needs { Native } {
+    if std.os.target_os() != 1u8 || v == 0 { return }
+    Native.cf_drop(v)
+}
+/// Every device of a class. The caller drops each one.
+priv fn devices(class: str) -> Vec<u32> needs { Native } {
+    let out: Vec<u32> = []
+    if std.os.target_os() != 1u8 { return out }
+    let found: u32 = 0
+    if Native.services(0, Native.matching(c_text(class).view_of()), mut found) != 0 { return out }
+    loop {
+        let d = Native.next_entry(found)
+        if d == 0 { break }
+        out.push(d)
+    }
+    let _ = Native.drop_entry(found)
+    out
+}
+priv fn property_of(device: u32, name: str) -> u64 needs { Native } {
+    if std.os.target_os() != 1u8 { return 0 }
+    let key = cf_string(name)
+    let v = Native.property(device, key, 0, 0)
+    cf_release(key)
+    v
+}
+/// A property of the device's children, or of its parents.
+priv fn related(device: u32, name: str, parents: bool) -> u64 needs { Native } {
+    if std.os.target_os() != 1u8 { return 0 }
+    let key = cf_string(name)
+    let v = Native.seek(device, c_text("IOService").view_of(), key, 0, if parents { 3 } else { 1 })
+    cf_release(key)
+    v
+}
+
+priv fn drives() -> Vec<Counter> needs { Native } {
+    let out: Vec<Counter> = []
+    if std.os.target_os() != 1u8 { return out }
+    for d in devices("IOBlockStorageDriver") {
+        let stats = property_of(d, "Statistics")
+        let a = cf_num(cf_get(stats, "Bytes (Read)"))
+        let b = cf_num(cf_get(stats, "Bytes (Write)"))
+        cf_release(stats)
+        let link = related(d, "Protocol Characteristics", true)
+        // A mounted disk image is a file, and its traffic is already counted on the disk that holds it.
+        let image = cf_str(cf_get(link, "Physical Interconnect")) == "Virtual Interface"
+        cf_release(link)
+        if a+b > 0 && !image {
+            let name = related(d, "BSD Name", false)
+            // macOS adds up how long requests took, not how long the disk was busy, so there is no busy figure.
+            if name != 0 { out.push(Counter { name: cf_str(name), a, b }) }
+            cf_release(name)
+        }
+        let _ = Native.drop_entry(d)
+    }
+    out.sort_by { x, y => x.name.cmp(y.name) }
+    out
+}
+
+/// Graphics in Apple silicon share the machine's memory, so the total is all of it.
+priv fn apple_gpus(total: u64) -> Vec<Gpu> needs { Native } {
+    let out: Vec<Gpu> = []
+    if std.os.target_os() != 1u8 { return out }
+    for d in devices("IOAccelerator") {
+        let stats = property_of(d, "PerformanceStatistics")
+        if stats != 0 {
+            let model = property_of(d, "model")
+            let name = cf_str(model)
+            cf_release(model)
+            let cores = property_of(d, "gpu-core-count")
+            let n = cf_num(cores)
+            cf_release(cores)
+            if name.is_empty() { name = "Apple GPU" }
+            out.push(Gpu {
+                name: if n > 0 { "$name, $n cores" } else { name },
+                busy10: std.num.min(1000, cf_num(cf_get(stats, "Device Utilization %"))*10),
+                used: cf_num(cf_get(stats, "In use system memory")),
+                total,
+            })
+            cf_release(stats)
+        }
+        let _ = Native.drop_entry(d)
+    }
+    out
+}
+
+/// Energy and clock speeds, which the system only gives as differences between two samples.
+priv struct Meter {
+    priv lib: u64 = 0
+    priv sub: u64 = 0
+    priv channels: u64 = 0
+    priv last: u64 = 0
+    priv at: u64 = 0
+    priv little: Vec<u64> = []
+    priv big: Vec<u64> = []
+    priv graphics: Vec<u64> = []
+    priv cpu10: u64 = 0
+    priv gpu10: u64 = 0
+    priv mhz: u64 = 0
+    priv clocks: Vec<u64> = []
+}
+/// Speeds in MHz from pairs of speed and voltage. Older chips store hertz, newer ones kilohertz.
+priv fn parse_speeds(b: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let top: u64 = 0
+    for i in 0..b.len/8 {
+        let v = std.bytes.load_u32_le(b, i*8).to_u64()
+        if v > 0 { out.push(v); top = std.num.max(top, v) }
+    }
+    let unit: u64 = if top > 100000000 { 1000000 } else { 1000 }
+    for v in mut out { v /= unit }
+    out
+}
+priv fn speeds_of(device: u32, name: str) -> Vec<u64> needs { Native } {
+    if std.os.target_os() != 1u8 { return [] }
+    let v = property_of(device, name)
+    if v == 0 { return [] }
+    let n = std.num.clamp(Native.cf_size(v), 0, 4096).to_u64()
+    let b = Vec.filled<u8>(n+1, 0)
+    let _ = Native.copy(mut b.items.slice_mut(0, n), Native.cf_bytes(v), n)
+    cf_release(v)
+    parse_speeds(b.view_of()[0..n])
+}
+/// The average speed while running, from the time spent at each step. A core that never ran rests at its lowest.
+priv fn pace(states: Vec<(str, u64)>, table: Vec<u64>) -> u64 {
+    if table.is_empty() { return 0 }
+    let i: u64 = 0
+    let time: u64 = 0
+    let sum: u64 = 0
+    for s in states {
+        if s.0 == "OFF" || s.0 == "IDLE" || s.0 == "DOWN" { continue }
+        if i >= table.len() { break }
+        time += s.1/1000
+        sum += s.1/1000*table[i]
+        i += 1
+    }
+    if time == 0 { table[0] } else { sum/time }
+}
+priv fn open_meter() -> Meter needs { Native } {
+    let m = Meter {}
+    if std.os.target_os() != 1u8 { return m }
+    let lib = Native.load(c"/usr/lib/libIOReport.dylib", 1)
+    if lib == 0 { return m }
+    let group = Native.symbol(lib, c"IOReportCopyChannelsInGroup")
+    let merge = Native.symbol(lib, c"IOReportMergeChannels")
+    let start = Native.symbol(lib, c"IOReportCreateSubscription")
+    // The library is private, so a future macOS may drop any part of it.
+    for name in [
+        c"IOReportCreateSamples", c"IOReportCreateSamplesDelta", c"IOReportChannelGetGroup",
+        c"IOReportChannelGetChannelName", c"IOReportChannelGetUnitLabel",
+        c"IOReportSimpleGetIntegerValue", c"IOReportStateGetCount", c"IOReportStateGetNameForIndex",
+        c"IOReportStateGetResidency",
+    ] { if Native.symbol(lib, name) == 0 { return m } }
+    if group == 0 || merge == 0 || start == 0 { return m }
+    let all: u64 = 0
+    for pair in [
+        ("Energy Model", ""), ("CPU Stats", "CPU Core Performance States"),
+        ("GPU Stats", "GPU Performance States"),
+    ] {
+        let a = cf_string(pair.0)
+        let b = if pair.1.is_empty() { 0u64 } else { cf_string(pair.1) }
+        let found = Native.report5(group, a, b, 0, 0, 0)
+        cf_release(a)
+        cf_release(b)
+        if found == 0 { continue }
+        if all == 0 { all = found } else { let _ = Native.report3(merge, all, found, 0); cf_release(found) }
+    }
+    if all == 0 { return m }
+    m.channels = Native.cf_dict(0, 0, all)
+    cf_release(all)
+    let kept: u64 = 0
+    m.sub = Native.subscribe(start, 0, m.channels, mut kept, 0, 0)
+    if m.sub == 0 { return m }
+    for d in devices("AppleARMIODevice") {
+        let raw = Vec.filled<u8>(128, 0)
+        let _ = Native.entry_name(d, mut raw.items.slice_mut(0, 128))
+        if field_text(raw.view_of(), 0, 128) == "pmgr" {
+            m.little = speeds_of(d, "voltage-states1-sram")
+            m.big = speeds_of(d, "voltage-states5-sram")
+            m.graphics = speeds_of(d, "voltage-states9")
+        }
+        let _ = Native.drop_entry(d)
+    }
+    m.lib = lib
+    m
+}
+/// Watts in tenths. A nanojoule each nanosecond is one watt.
+priv fn watts(amount: u64, unit: str, ns: u64) -> u64 {
+    rate(amount*(match unit { "mJ" => 1000000, "uJ" => 1000, _ => 1u64 }), ns, 10)
+}
+priv fn read_meter(mut m: Meter, now: u64) needs { Native } {
+    if std.os.target_os() != 1u8 || m.lib == 0 { return }
+    let next = Native.report3(Native.symbol(m.lib, c"IOReportCreateSamples"), m.sub, m.channels, 0)
+    if next == 0 { return }
+    let was = m.last
+    let ns = sub(now, m.at)
+    m.last = next
+    m.at = now
+    if was == 0 { return }
+    let change = Native.report3(Native.symbol(m.lib, c"IOReportCreateSamplesDelta"), was, next, 0)
+    cf_release(was)
+    if change == 0 { return }
+    let group = Native.symbol(m.lib, c"IOReportChannelGetGroup")
+    let title = Native.symbol(m.lib, c"IOReportChannelGetChannelName")
+    let label = Native.symbol(m.lib, c"IOReportChannelGetUnitLabel")
+    let value = Native.symbol(m.lib, c"IOReportSimpleGetIntegerValue")
+    let count = Native.symbol(m.lib, c"IOReportStateGetCount")
+    let state = Native.symbol(m.lib, c"IOReportStateGetNameForIndex")
+    let time = Native.symbol(m.lib, c"IOReportStateGetResidency")
+    let list = cf_get(change, "IOReportChannels")
+    m.clocks = []
+    m.cpu10 = 0
+    m.gpu10 = 0
+    for i in 0..(if list == 0 { 0u64 } else { Native.cf_count(list).to_u64() }) {
+        let c = Native.cf_at(list, i.to_i64())
+        let name = cf_str(Native.report1(title, c))
+        // The largest chips are two dies, each with its own total.
+        let cpu = name.ends_with("CPU Energy")
+        if cpu || name.ends_with("GPU Energy") {
+            let w = watts(Native.report2(value, c, 0), cf_str(Native.report1(label, c)).trim(), ns)
+            if cpu { m.cpu10 += w } else { m.gpu10 += w }
+            continue
+        }
+        if cf_str(Native.report1(group, c)) == "Energy Model" { continue }
+        let states: Vec<(str, u64)> = []
+        for j in 0..Native.report1(count, c)%65536 {
+            states.push((cf_str(Native.report2(state, c, j.to_i32())), Native.report2(time, c, j.to_i32())))
+        }
+        if name == "GPUPH" { m.mhz = pace(states, m.graphics) }
+        else if name.contains("CPU") { m.clocks.push(pace(states, if name.contains("ECPU") { m.little } else { m.big })) }
+    }
+    cf_release(change)
+}
+
+/// The controller that watches temperatures and fans. Readings are found by a four letter name.
+priv struct Thermal {
+    priv port: u32 = 0
+    priv cpu: Vec<u32> = []
+    priv gpu: Vec<u32> = []
+    priv fans: Vec<u32> = []
+}
+/// A 32 bit float in tenths. Negative, absurd and non-numbers count as 0.
+priv fn tenths(bits: u32) -> u64 {
+    let power = (bits/8388608).to_u64()
+    if power < 120 || power >= 150 { return 0 }
+    let v = (bits%8388608+8388608).to_u64()*10
+    for _ in 0..(150-power) { v /= 2 }
+    v
+}
+/// One exchange with the controller, or nothing when it refused.
+priv fn consult(port: u32, what: u8, key: u32, index: u32, size: u32) -> Vec<u8> needs { Native } {
+    if std.os.target_os() != 1u8 { return [] }
+    let ask = Vec.filled<u8>(80, 0)
+    ask.put_u32_le(0, key)
+    ask.put_u32_le(28, size)
+    ask[42] = what
+    ask.put_u32_le(44, index)
+    let out = Vec.filled<u8>(80, 0)
+    let room: u64 = 80
+    if Native.call(port, 2, ask.view_of(), 80, mut out.items.slice_mut(0, 80), mut room) != 0 || out[40] != 0 {
+        return []
+    }
+    out
+}
+priv fn key_at(port: u32, i: u64) -> u32 needs { Native } {
+    let b = consult(port, 8, 0, i.to_u32(), 0)
+    if b.is_empty() { 0 } else { std.bytes.load_u32_le(b.view_of(), 0) }
+}
+priv fn is_float(port: u32, key: u32) -> bool needs { Native } {
+    let b = consult(port, 9, key, 0, 0)
+    // "flt ", four bytes long.
+    b.len() == 80 && std.bytes.load_u32_le(b.view_of(), 28) == 4 && std.bytes.load_u32_le(b.view_of(), 32) == 0x666c7420
+}
+priv fn level_of(port: u32, key: u32) -> u64 needs { Native } {
+    let b = consult(port, 5, key, 0, 4)
+    if b.is_empty() { 0 } else { tenths(std.bytes.load_u32_le(b.view_of(), 48)) }
+}
+priv fn open_thermal() -> Thermal needs { Native } {
+    let t = Thermal {}
+    if std.os.target_os() != 1u8 { return t }
+    for d in devices("AppleSMC") {
+        let raw = Vec.filled<u8>(128, 0)
+        let _ = Native.entry_name(d, mut raw.items.slice_mut(0, 128))
+        if t.port == 0 && field_text(raw.view_of(), 0, 128) == "AppleSMCKeysEndpoint" {
+            let port: u32 = 0
+            if Native.connect(d, Native.own_task(), 0, mut port) == 0 { t.port = port }
+        }
+        let _ = Native.drop_entry(d)
+    }
+    if t.port == 0 { return t }
+    // "#KEY" holds how many names there are. They are sorted, so look for a stretch instead of reading thousands.
+    let b = consult(t.port, 5, 0x234b4559, 0, 4)
+    let total = if b.is_empty() { 0 } else { std.bytes.load_u32_be(b.view_of(), 48).to_u64() }
+    for part in [("Te", 0u64), ("Tp", 0), ("Tg", 1)] {
+        let first = (part.0.byte(0).to_u32()*256+part.0.byte(1).to_u32())*65536
+        let lo: u64 = 0
+        let hi = total
+        while lo < hi {
+            let mid = (lo+hi)/2
+            if key_at(t.port, mid) < first { lo = mid+1 } else { hi = mid }
+        }
+        while lo < total {
+            let key = key_at(t.port, lo)
+            if key/65536 != first/65536 { break }
+            if is_float(t.port, key) { if part.1 == 0 { t.cpu.push(key) } else { t.gpu.push(key) } }
+            lo += 1
+        }
+    }
+    for i in 0u32..8 {
+        // F0Ac, F1Ac and so on.
+        let key = 0x46304163+i*65536
+        if !is_float(t.port, key) { break }
+        t.fans.push(key)
+    }
+    t
+}
+/// The average of a set of sensors, in tenths of a degree. Sensors of parts that are off read nonsense.
+priv fn warmth(port: u32, keys: Vec<u32>) -> u64 needs { Native } {
+    let n: u64 = 0
+    let sum: u64 = 0
+    for k in keys {
+        let v = level_of(port, k)
+        if v >= 100 && v < 1300 { sum += v; n += 1 }
+    }
+    if n == 0 { 0 } else { sum/n }
+}
+
+/// What changes quickly: graphics, power, speeds and heat.
+priv fn apple_readings(mut f: Frame, mut w: Watch) needs { Native } {
+    if std.os.target_os() != 1u8 { return }
+    f.gpus = apple_gpus(f.total)
+    read_meter(mut w.meter, f.time_ns)
+    if w.meter.clocks.len() == f.cores { f.clocks = w.meter.clocks.clone() }
+    f.cpu_temp10 = warmth(w.thermal.port, w.thermal.cpu)
+    if !f.gpus.is_empty() {
+        f.gpus[0].watts10 = w.meter.gpu10
+        f.gpus[0].mhz = w.meter.mhz
+        f.gpus[0].temp10 = warmth(w.thermal.port, w.thermal.gpu)
+    }
+}
+priv fn apple_sensors(f: Frame, w: Watch) -> Vec<str> needs { Native } {
+    let out: Vec<str> = []
+    if std.os.target_os() != 1u8 { return out }
+    if f.cpu_temp10 > 0 { out.push("processor|${f.cpu_temp10/10}°C") }
+    if w.meter.cpu10 > 0 { out.push("processor power|${power(w.meter.cpu10)}") }
+    // PSTR
+    let all = if w.thermal.port == 0 { 0 } else { level_of(w.thermal.port, 0x50535452) }
+    if all > 0 { out.push("whole machine|${power(all)}") }
+    for i in 0..w.thermal.fans.len() {
+        let v = level_of(w.thermal.port, w.thermal.fans[i])/10
+        out.push("fan ${i+1}|${if v == 0 { "off" } else { "$v rpm" }}")
+    }
+    for d in devices("AppleSmartBattery") {
+        let now = property_of(d, "CurrentCapacity")
+        let full = property_of(d, "MaxCapacity")
+        let filling = property_of(d, "IsCharging")
+        let plugged = property_of(d, "ExternalConnected")
+        if now != 0 && cf_num(full) > 0 {
+            let how = if filling != 0 && Native.cf_true(filling) != 0 {
+                "charging"
+            } else if plugged != 0 && Native.cf_true(plugged) != 0 {
+                "plugged in"
+            } else {
+                "discharging"
+            }
+            out.push("battery|${cf_num(now)*100/cf_num(full)}% $how")
+        }
+        for v in [now, full, filling, plugged] { cf_release(v) }
+        let _ = Native.drop_entry(d)
+    }
+    out
+}
+
+/// Entries of 2168 bytes. One disk holds many volumes that share its space, and the Finder hides all but the
+/// first, so only what the Finder shows is kept. Read-only ones are disk images and always full.
+priv fn parse_volumes(b: [u8]) -> Vec<Mount> {
+    let out: Vec<Mount> = []
+    for i in 0..b.len/2168 {
+        let o = i*2168
+        let flags = std.bytes.load_u32_le(b, o+64)
+        let path = field_text(b, o+88, o+1112)
+        let device = field_text(b, o+1112, o+2136)
+        if !device.starts_with("/dev/") || (path != "/" && flags & 1048577 != 0) { continue }
+        let block = std.bytes.load_u32_le(b, o).to_u64()
+        let total = std.bytes.load_u64_le(b, o+8)
+        if total == 0 { continue }
+        out.push(Mount {
+            path, device,
+            kind: field_text(b, o+72, o+88),
+            used: sub(total, std.bytes.load_u64_le(b, o+16))*block,
+            total: total*block,
+        })
+    }
+    out
+}
+priv fn volumes() -> Vec<Mount> needs { Native } {
+    if std.os.target_os() != 1u8 { return [] }
+    let b = Vec.filled<u8>(2168*128, 0)
+    // Without waiting, so a network drive that went away cannot hold everything up.
+    let n = Native.filesystems(mut b.items.slice_mut(0, 2168*128), 277504, 2)
+    parse_volumes(b.view_of()[0..std.num.clamp(n, 0, 128).to_u64()*2168])
+}

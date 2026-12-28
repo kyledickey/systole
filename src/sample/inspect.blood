@@ -59,7 +59,7 @@ priv fn health(f: Frame) -> Vec<str> {
     }
     lines.push("Hardware age  ${sub(f.time_ns, f.sensor_ns)/1000000} ms")
     if std.os.target_os() == 0u8 { lines.push("Sources  procfs · sysfs · optional NVML") }
-    if std.os.target_os() == 1u8 { lines.push("Sources  Mach · libproc · sysctl") }
+    if std.os.target_os() == 1u8 { lines.push("Sources  Mach · libproc · sysctl · IOKit · IOReport · launchd") }
     if std.os.target_os() == 2u8 { lines.push("Sources  Win32 · Tool Help · PSAPI") }
     if f.cpu.is_empty() { lines.push("CPU counters unavailable") }
     if f.tasks.is_empty() { lines.push("Process enumeration unavailable or denied") }

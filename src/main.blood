@@ -126,7 +126,7 @@ priv fn command_line(args: Vec<str>) -> u8 needs {
     let w = watch()
     w.eager = true
     let s = State {}
-    if std.os.target_os() == 0u8 { introduce(mut s) }
+    if std.os.target_os() != 2u8 { introduce(mut s) }
     if a.verb == "end" || a.verb == "pause" || a.verb == "resume" || a.verb == "renice" {
         let pid = std.num.parse_u64(text) ?? return complain("$text is not a process id. Find one with systole top $text")
         let f = collect()
@@ -155,7 +155,7 @@ priv fn command_line(args: Vec<str>) -> u8 needs {
             return complain("$text does not match exactly one service or container. See systole services $text")
         }
         if a.verb == "logs" {
-            let lines = unit_logs(f.units[at], w, flag_num(a, "limit", 50))
+            let lines = unit_logs(f.units[at], w, flag_num(a, "limit", 50), false)
             std.sys.Stdio.write_out(if json {
                 "${std.json.encode(lines)}\n"
             } else if lines.is_empty() {
@@ -242,7 +242,7 @@ priv fn command_line(args: Vec<str>) -> u8 needs {
 }
 
 priv fn record(a: Args) -> u8 needs {
-    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.os.Libc, Native,
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, Native,
 } fails {
     std.sys.IoError
 } {
@@ -268,7 +268,7 @@ priv fn record(a: Args) -> u8 needs {
 }
 /// Hands over one line of JSON per sample until the count is reached or a signal arrives.
 priv fn samples(ms: u64, count: u64, mut w: Watch, guard: std.sys.SignalWatcher, put_line: [u8] -> () fails E) -> u64 needs {
-    std.sys.Fs, std.sys.Env, std.sys.Signals, std.os.Libc, Native,
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.os.Libc, Native,
 } fails E {
     let prev = observe(mut w, Frame {})
     let n: u64 = 0

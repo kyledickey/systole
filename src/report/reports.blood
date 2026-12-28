@@ -105,7 +105,7 @@ priv fn service_of(u: Unit) -> Service {
 }
 /// Samples for `ms`, spread over at least two frames.
 priv fn watch_for(mut w: Watch, ms: u64) -> Vec<Frame> needs {
-    std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, Native,
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, Native,
 } {
     let frames: Vec<Frame> = [observe(mut w, Frame {})]
     let steps = std.num.max(1, ms/500)
@@ -354,7 +354,7 @@ priv fn net_text(pen: Pen, r: NetReport, f: Frame, s: State) -> str {
 priv fn port_of(address: str) -> u64 { num(address[(std.text.rfind(address, ":") ?? 0)+1..address.len()]) }
 
 priv fn detail_of(mut s: State, mut w: Watch, pid: u64) -> Option<(ProcDetail, Frame)> needs {
-    std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, Native,
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, Native,
 } {
     let a = observe(mut w, Frame {})
     let at = NONE
@@ -363,10 +363,10 @@ priv fn detail_of(mut s: State, mut w: Watch, pid: u64) -> Option<(ProcDetail, F
     s.pick = pid
     s.pick_start = a.tasks[at].start
     learn(mut s, a)
-    inspect(mut s, a)
+    inspect(mut s, a, w)
     std.time.sleep(std.time.nanos(1000000000))
     let f = observe(mut w, a)
-    inspect(mut s, f)
+    inspect(mut s, f, w)
     let i = task_at(f, pid, s.pick_start)
     if i == NONE { return .None }
     let t = f.tasks[i]
@@ -377,7 +377,7 @@ priv fn detail_of(mut s: State, mut w: Watch, pid: u64) -> Option<(ProcDetail, F
     for l in f.links { if l.pid == pid { links.push(l.clone()) } }
     .Some((ProcDetail {
         process: proc_of(s, t),
-        running_seconds: sub(f.uptime, t.start/std.num.max(1, f.hz)),
+        running_seconds: lifetime(f, t),
         cpu_seconds: t.ticks/std.num.max(1, f.hz),
         parents: lineage(f, s, t),
         service: b.unit.clone(),
@@ -412,7 +412,7 @@ priv fn detail_text(pen: Pen, d: ProcDetail) -> str {
         ("state", k.state.clone()), ("user", k.user.clone()), (
             "running", age(d.running_seconds),
         ), ("cpu time", age(d.cpu_seconds)),
-        ("threads", "${k.threads}"), ("nice", "${k.nice}"), (
+        ("threads", if k.threads > 0 { "${k.threads}" } else { "" }), ("nice", "${k.nice}"), (
             "open files",
             if d.open_files > 0 { "${d.open_files}" } else { "" },
         ),
@@ -445,14 +445,14 @@ priv fn disks_text(pen: Pen, f: Frame) -> str {
     let rows: Vec<Vec<str>> = []
     for d in f.disks {
         if d.a+d.b > 0 {
-            rows.push([percent(d.busy10), units(d.first), units(d.second), units(d.a), units(d.b), d.name.clone()])
+            rows.push([if f.booted > 0 { "" } else { percent(d.busy10) }, units(d.first), units(d.second), units(d.a), units(d.b), d.name.clone()])
         }
     }
     if !rows.is_empty() {
         out.push("\n")
         out.push(grid(
             pen,
-            [">busy", ">read/s", ">write/s", ">read", ">written", "device"],
+            [if f.booted > 0 { "" } else { ">busy" }, ">read/s", ">write/s", ">read", ">written", "device"],
             rows,
             [p.disk, p.disk, p.disk, 1, 1, 0],
         ))
@@ -461,11 +461,11 @@ priv fn disks_text(pen: Pen, f: Frame) -> str {
 }
 priv fn gpu_text(pen: Pen, f: Frame, s: State) -> str {
     let p = shades(0)
-    if f.gpus.is_empty() { return "No supported GPU found. Systole reads NVIDIA and AMD cards on Linux\n" }
+    if f.gpus.is_empty() { return "No supported GPU found. Systole reads NVIDIA and AMD cards on Linux, and Apple silicon\n" }
     let out = ""
     for g in f.gpus {
         out.push("${strong(pen, terminal.sanitize(g.name))}\n")
-        out.push("busy     ${meter(pen, g.busy10, 1000, 20, p.gpu)} ${pad(percent(g.busy10), 5)}   ${g.mhz} MHz   ${g.temp10/10}°C${if g.watts10 > 0 { "   ${g.watts10/10} W" } else { "" }}\n")
+        out.push("busy     ${meter(pen, g.busy10, 1000, 20, p.gpu)} ${pad(percent(g.busy10), 5)}   ${g.mhz} MHz   ${g.temp10/10}°C${if g.watts10 > 0 { "   ${power(g.watts10)}" } else { "" }}\n")
         out.push("memory   ${meter(pen, g.used, std.num.max(1, g.total), 20, p.gpu)} ${pad(percent(rate(g.used, g.total, 1000)), 5)}   ${units(g.used)} of ${units(g.total)}\n")
         let rows: Vec<Vec<str>> = []
         for c in g.clients {

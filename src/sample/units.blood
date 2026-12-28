@@ -108,15 +108,32 @@ priv struct DockerEntry {
     @std.Json(rename: "State") priv state: str = ""
     @std.Json(rename: "Status") priv status: str = ""
 }
-priv fn docker_path() -> str needs { std.sys.Fs, std.sys.Env } {
+/// The engine DOCKER_HOST names, or else the first that takes a call. One that stopped leaves its socket behind.
+priv fn docker_path() -> str needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
     let run = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    let chosen = std.sys.Env.var("DOCKER_HOST") ?? ""
+    // Whoever chose an engine must never end up stopping containers of another.
+    if chosen.starts_with("unix://") { return chosen[7..chosen.len()].clone() }
+    let last = ""
     for p in [
         "/var/run/docker.sock", "/run/podman/podman.sock", "$run/docker.sock",
-        "$run/podman/podman.sock",
+        "$run/podman/podman.sock", "$home/.docker/run/docker.sock", "$home/.orbstack/run/docker.sock",
+        "$home/.colima/default/docker.sock", "$home/.rd/docker.sock",
+        "$home/.local/share/containers/podman/machine/podman.sock",
     ] {
-        if std.sys.Fs.exists(p) ?? false { return p.clone() }
+        if p.is_empty() || !(std.sys.Fs.exists(p) ?? false) { continue }
+        if answers(p) { return p.clone() }
+        last = p.clone()
     }
-    ""
+    last
+}
+priv fn answers(path: str) -> bool needs { std.os.Libc } {
+    // Windows has no unix sockets to speak of, and no containers to show yet.
+    if std.os.target_os() == 2u8 { return false }
+    let fd = std.os.unix_connect_nonblocking(path) ?? return false
+    std.os.close_quiet(move fd)
+    true
 }
 /// One request to the container engine, given up on after `ms` so a stuck engine cannot freeze the monitor.
 priv fn docker(path: str, verb: str, target: str, ms: u64) -> Option<std.bytes.Bytes> needs { std.os.Libc } {
@@ -159,7 +176,16 @@ priv fn ask_engine(path: str, verb: str, target: str, ms: u64) -> Option<std.byt
 /// Names, images and states for every container, stopped ones included.
 priv fn containers(mut w: Watch) -> bool needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
     if w.engine.is_empty() { w.engine = docker_path() }
-    let body = docker(w.engine, "GET", "/containers/json?all=1", 400) ?? return false
+    let .Some(body) = docker(w.engine, "GET", "/containers/json?all=1", 400) else {
+        w.missed += 1
+        // A busy engine keeps its list for a while. One that is gone does not, and another may be in use by the next look.
+        if std.os.target_os() == 1u8 && (w.missed >= 3 || !answers(w.engine)) {
+            w.engine = ""
+            w.containers = []
+        }
+        return false
+    }
+    w.missed = 0
     w.containers = std.json.decode_bytes<Vec<DockerEntry>>(body.view_of()) ?? return false
     true
 }
@@ -180,13 +206,23 @@ priv fn measure_unit(mut u: Unit, physical: Vec<str>) needs { std.sys.Fs } {
         }
     }
 }
-priv fn units_of(mut f: Frame, prev: Frame, mut w: Watch) needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
-    if std.os.target_os() != 0u8 { return }
+priv fn container_name(c: DockerEntry) -> str {
+    if c.names.is_empty() { c.id[0..std.num.min(12, c.id.len())].clone() } else { c.names[0].replace("/", "") }
+}
+priv fn units_of(mut f: Frame, prev: Frame, mut w: Watch) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, Native,
+} {
+    if std.os.target_os() == 2u8 { return }
     if !w.eager && prev.unit_ns != 0 && sub(f.time_ns, prev.unit_ns) < 2000000000 {
         f.units = prev.units.clone()
         f.unit_ns = prev.unit_ns
         return
     }
+    if std.os.target_os() == 1u8 { launchd_units(mut f, prev, mut w) } else { cgroup_units(mut f, prev, mut w) }
+    f.units.sort_by { a, b => if a.cpu10 != b.cpu10 { b.cpu10.cmp(a.cpu10) } else { b.memory.cmp(a.memory) } }
+    f.unit_ns = f.time_ns
+}
+priv fn cgroup_units(mut f: Frame, prev: Frame, mut w: Watch) needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
     if w.walked == 0 || w.stale || sub(f.time_ns, w.walked) >= 6000000000 {
         w.groups.clear()
         walk("", 0, mut w.groups)
@@ -227,11 +263,7 @@ priv fn units_of(mut f: Frame, prev: Frame, mut w: Watch) needs { std.sys.Fs, st
     }
     for c in w.containers {
         let id = "container:${c.id}"
-        let name = if c.names.is_empty() {
-            c.id[0..std.num.min(12, c.id.len())].clone()
-        } else {
-            c.names[0].replace("/", "")
-        }
+        let name = container_name(c)
         let live = false
         for u in mut f.units {
             if u.id == id {
@@ -251,10 +283,14 @@ priv fn units_of(mut f: Frame, prev: Frame, mut w: Watch) needs { std.sys.Fs, st
             })
         }
     }
-    f.units.sort_by { a, b => if a.cpu10 != b.cpu10 { b.cpu10.cmp(a.cpu10) } else { b.memory.cmp(a.memory) } }
-    f.unit_ns = f.time_ns
 }
 
+/// Whether starting, stopping and restarting makes sense for it.
+priv fn steerable(u: Unit) -> bool {
+    if u.kind == "container" || u.id.ends_with(".service") { return true }
+    // Only launchd leaves a stopped job in the list, and that one has no path.
+    u.path.starts_with("gui/") || u.path.starts_with("user/") || (u.path.is_empty() && u.id.starts_with("user:"))
+}
 /// The unit's own file name, without the prefix that says whose manager owns it.
 priv fn unit_file(u: Unit) -> str { u.id.replace("user:", "").replace("system:", "") }
 priv fn unit_at(f: Frame, text: str) -> u64 {
@@ -282,8 +318,9 @@ priv fn unframe(b: [u8]) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 /// Recent log lines, oldest first.
-priv fn unit_logs(u: Unit, w: Watch, lines: u64) -> Vec<str> needs { std.os.Libc, std.sys.Process } {
+priv fn unit_logs(u: Unit, w: Watch, lines: u64, quick: bool) -> Vec<str> needs { std.os.Libc, std.sys.Process } {
     let text = ""
+    if std.os.target_os() == 1u8 && u.kind != "container" { return job_logs(u, w.domain, lines, quick) }
     if u.kind == "container" {
         let body = docker(
             w.engine,
@@ -314,6 +351,7 @@ priv fn unit_action(u: Unit, verb: str, w: Watch) -> str needs { std.os.Libc, st
         let done = docker(w.engine, "POST", "/containers/${u.id[10..u.id.len()]}/$verb", 15000).is_some()
         return if done { "Done. ${u.name}: $verb" } else { "The container engine refused or timed out" }
     }
+    if std.os.target_os() == 1u8 { return job_action(u, w.domain, verb) }
     let c = std.sys.command("systemctl")
     if u.id.starts_with("user:") { std.sys.arg(mut c, "--user") }
     for a in ["--no-ask-password", "--no-block", verb.clone(), "--", unit_file(u)] { std.sys.arg(mut c, a) }

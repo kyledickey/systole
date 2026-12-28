@@ -189,17 +189,20 @@ priv fn clocks(cores: u64) -> Vec<u64> needs { std.sys.Fs } {
     out
 }
 
-priv fn extras(mut f: Frame, prev: Frame, gpu: u64) needs { std.sys.Fs, Native } {
+priv fn extras(mut f: Frame, prev: Frame, mut w: Watch) needs { std.sys.Fs, Native } {
     if std.os.target_os() == 2u8 { f.monitor_pid = Native.win_pid().to_u64() }
     if std.os.target_os() == 0u8 || std.os.target_os() == 1u8 { f.monitor_pid = Native.self_pid().to_u64() }
-    if prev.sensor_ns == 0 || sub(f.time_ns, prev.sensor_ns) >= 1000000000 {
+    // Power and speeds on a Mac are the difference between two looks, so a short command needs both.
+    let twice = w.eager && std.os.target_os() == 1u8
+    if twice || prev.sensor_ns == 0 || sub(f.time_ns, prev.sensor_ns) >= 1000000000 {
         if std.os.target_os() == 0u8 {
-            nvidia(gpu, mut f.gpus)
+            nvidia(w.gpu, mut f.gpus)
             radeon(mut f.gpus)
             f.gpus.sort_by { a, b => b.total.cmp(a.total) }
             f.clocks = clocks(f.cores)
             f.cpu_temp10 = cpu_temperature()
         }
+        if std.os.target_os() == 1u8 { apple_readings(mut f, mut w) }
         f.sensor_ns = f.time_ns
     } else {
         f.gpus = prev.gpus.clone()
@@ -207,11 +210,12 @@ priv fn extras(mut f: Frame, prev: Frame, gpu: u64) needs { std.sys.Fs, Native }
         f.cpu_temp10 = prev.cpu_temp10
         f.sensor_ns = prev.sensor_ns
     }
-    if prev.slow_ns == 0 || sub(f.time_ns, prev.slow_ns) >= 5000000000 {
+    if twice || prev.slow_ns == 0 || sub(f.time_ns, prev.slow_ns) >= 5000000000 {
         if std.os.target_os() == 0u8 {
             f.sensors = sensors()
             f.mounts = mounts()
         }
+        if std.os.target_os() == 1u8 { f.sensors = apple_sensors(f, w); f.mounts = volumes() }
         f.slow_ns = f.time_ns
     } else {
         f.sensors = prev.sensors.clone()

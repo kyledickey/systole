@@ -46,7 +46,7 @@ priv struct Member {
 }
 
 /// Adds the frame's processes that descend from `root`, and returns ticks spent, bytes held and processes alive.
-priv fn follow(mut all: Vec<Member>, f: Frame, root: u64) -> (u64, u64, u64) needs { std.sys.Fs } {
+priv fn follow(mut all: Vec<Member>, f: Frame, root: u64) -> (u64, u64, u64) needs { std.sys.Fs, Native } {
     let known: Map<u64, u64> = Map.new()
     for i in 0..all.len() { if all[i].live { known.insert(all[i].pid, i) } }
     for m in mut all { m.live = false }
@@ -82,10 +82,7 @@ priv fn follow(mut all: Vec<Member>, f: Frame, root: u64) -> (u64, u64, u64) nee
             all[at].last_ns = f.time_ns
             all[at].name = t.name.clone()
             all[at].peak = std.num.max(all[at].peak, t.rss)
-            for line in read("/proc/${t.pid}/io").lines() {
-                if line.starts_with("read_bytes: ") { all[at].read = num(line[12..line.len()]) }
-                if line.starts_with("write_bytes: ") { all[at].written = num(line[13..line.len()]) }
-            }
+            if disk_use(t.pid) is .Some(io) { all[at].read = io.0; all[at].written = io.1 }
         }
     }
     (spent, held, alive)

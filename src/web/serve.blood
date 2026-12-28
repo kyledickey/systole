@@ -435,7 +435,7 @@ priv fn attend(mut v: Server, mut poll: std.sys.Poller, fd: i32, writable: bool,
 }
 /// Takes a sample, files it, and sends it to every open page.
 priv fn pulse(mut v: Server, mut poll: std.sys.Poller) needs {
-    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, Native,
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, Native,
 } {
     let f = observe(mut v.w, if v.frames.is_empty() { Frame {} } else { v.frames[v.frames.len()-1].clone() })
     learn(mut v.s, f)
@@ -467,13 +467,21 @@ priv fn pulse(mut v: Server, mut poll: std.sys.Poller) needs {
 }
 
 /// The address of this machine on its home network, or on Tailscale.
-priv fn own_address(tail: bool) -> str needs { std.sys.Net, std.sys.Fs } {
+priv fn own_address(tail: bool) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
     let all = std.sys.Net.local_addrs() ?? []
     // The route table says which network the default gateway is on, so container bridges are not mistaken for it.
     let gate = ""
     for line in read("/proc/net/route").lines() {
         let w = words(line.replace("\t", " "))
         if w.len() > 7 && w[1] == "00000000" { gate = w[0].clone(); break }
+    }
+    if !tail && std.os.target_os() == 1u8 {
+        // The default route can lead into a VPN, so ask the network ports themselves, Wi-Fi and Ethernet first.
+        for i in 0..10 {
+            if ask_program(["/usr/sbin/ipconfig", "getifaddr", "en$i"], 2) is .Some(r) {
+                for a in all { if a.text() == r.stdout.trim() { return a.text() } }
+            }
+        }
     }
     if !tail {
         for line in read("/proc/net/route").lines() {
@@ -558,7 +566,7 @@ priv fn serve(a: Args, pen: Pen, json: bool) -> u8 needs {
         drop_fd(near)
         return complain("The system has no random numbers to make a key from")
     }
-    if std.os.target_os() == 0u8 { introduce(mut v.s) }
+    if std.os.target_os() != 2u8 { introduce(mut v.s) }
     if v.s.host.is_empty() { v.s.host = std.sys.Env.hostname() ?? "this computer" }
     let far: i32 = -1
     if !kind.is_empty() {

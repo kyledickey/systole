@@ -1,0 +1,107 @@
+namespace systole
+
+/// Every C function systole calls, for all platforms.
+priv extern service Native {
+    @target(os: "windows") fn win_pid() -> u32 = "GetCurrentProcessId";
+    @target(os: "windows") fn priority(h: u64, class: u32) -> i32 = "SetPriorityClass";
+    @target(os: "windows") fn terminate(h: u64, exit_code: u32) -> i32 = "TerminateProcess";
+    @target(os: "linux") fn bind_pid(pid: i32, flags: u32) -> i32 = "pidfd_open";
+    @target(os: "linux") fn send(fd: i32, sig: i32, info: u64, flags: u32) -> i32 = "pidfd_send_signal";
+    @target(os: "linux") fn release(fd: i32) -> i32 = "close";
+    @target(os: "windows") fn times(mut idle: u64, mut kernel: u64, mut user: u64) -> i32 = "GetSystemTimes";
+    @target(os: "windows") fn memory(@ptr mut data: [u64]) -> i32 = "GlobalMemoryStatusEx";
+    @target(os: "windows") fn processors(group: u16) -> u32 = "GetActiveProcessorCount";
+    @target(os: "windows") fn snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot";
+    @target(os: "windows") fn first(handle: u64, @ptr mut data: [u8]) -> i32 = "Process32FirstW";
+    @target(os: "windows") fn next(handle: u64, @ptr mut data: [u8]) -> i32 = "Process32NextW";
+    @target(os: "windows") fn open(rights: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    @target(os: "windows") fn proc_times(
+        handle: u64, mut start: u64, mut end: u64, mut kernel: u64, mut user: u64,
+    ) -> i32 = "GetProcessTimes";
+    @target(os: "windows") fn close(handle: u64) -> i32 = "CloseHandle";
+    @target(os: "windows") fn rss(
+        handle: u64, @ptr mut data: [u64], size: u32,
+    ) -> i32 = "K32GetProcessMemoryInfo";
+    @target(os: "linux", os: "macos") fn load(name: std.ffi.CStr, mode: i32) -> u64 = "dlopen";
+    @target(os: "linux", os: "macos") fn symbol(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    @target(os: "linux") fn socket(family: i32, kind: i32, proto: i32) -> i32 = "socket";
+    @target(os: "linux") fn ask(fd: i32, @ptr data: [u8], size: u64, flags: i32) -> i64 = "send";
+    @target(os: "linux") fn answer(fd: i32, @ptr mut data: [u8], size: u64, flags: i32) -> i64 = "recv";
+    @target(os: "linux") fn space(@ptr path: [u8], @ptr mut data: [u64]) -> i32 = "statvfs";
+    @indirect fn text(fp: u64, dev: u64, @ptr mut data: [u8], size: u32) -> i32;
+    @indirect fn init(fp: u64) -> i32;
+    @indirect fn device(fp: u64, index: u32, mut dev: u64) -> i32;
+    @indirect fn query(fp: u64, dev: u64, @ptr mut data: [u32]) -> i32;
+    @indirect fn field(fp: u64, dev: u64, kind: u32, mut data: u32) -> i32;
+    @indirect fn clients(fp: u64, dev: u64, mut count: u32, @ptr mut data: [u64]) -> i32;
+    @target(os: "linux", os: "macos") fn signal(pid: i32, sig: i32) -> i32 = "kill";
+    @target(os: "linux", os: "macos") fn nice(which: i32, pid: i32, value: i32) -> i32 = "setpriority";
+    @target(os: "linux", os: "macos") fn mode(@ptr path: [u8], bits: u32) -> i32 = "chmod";
+    @target(os: "linux", os: "macos") fn tty(fd: i32) -> i32 = "isatty";
+    @target(os: "linux", os: "macos") fn self_pid() -> i32 = "getpid";
+    @target(os: "linux") fn conf(k: i32) -> i64 = "sysconf";
+
+    // macOS: the kernel. Structures are read as bytes, at the offsets the SDK headers give them.
+    @target(os: "macos") fn host() -> u32 = "mach_host_self";
+    @target(os: "macos") fn own_task() -> u32 = "mach_task_self";
+    @target(os: "macos") fn drop_port(task: u32, port: u32) -> i32 = "mach_port_deallocate";
+    @target(os: "macos") fn vm(
+        h: u32, flavor: i32, @ptr mut data: [u32], mut count: u32,
+    ) -> i32 = "host_statistics64";
+    @target(os: "macos") fn lanes(
+        h: u32, flavor: i32, mut cores: u32, mut data: u64, mut count: u32,
+    ) -> i32 = "host_processor_info";
+    @target(os: "macos") fn unmap(task: u32, at: u64, size: u64) -> i32 = "vm_deallocate";
+    @target(os: "macos") fn copy(@ptr mut to: [u8], from: u64, size: u64) -> u64 = "memcpy";
+    @target(os: "macos") fn length(text: u64) -> u64 = "strlen";
+    @target(os: "macos") fn page() -> i32 = "getpagesize";
+    @target(os: "macos") fn clock(id: i32) -> u64 = "clock_gettime_nsec_np";
+    @target(os: "macos") fn named(
+        @ptr key: [u8], @ptr mut data: [u8], mut size: u64, from: u64, n: u64,
+    ) -> i32 = "sysctlbyname";
+    @target(os: "macos") fn numbered(
+        @ptr key: [i32], n: u32, @ptr mut data: [u8], mut size: u64, from: u64, m: u64,
+    ) -> i32 = "sysctl";
+    @target(os: "macos") fn pids(
+        kind: u32, info: u32, @ptr mut data: [i32], size: i32,
+    ) -> i32 = "proc_listpids";
+    @target(os: "macos") fn info(
+        pid: i32, kind: i32, arg: u64, @ptr mut data: [u8], size: i32,
+    ) -> i32 = "proc_pidinfo";
+    @target(os: "macos") fn usage(pid: i32, kind: i32, @ptr mut data: [u8]) -> i32 = "proc_pid_rusage";
+    @target(os: "macos") fn program(pid: i32, @ptr mut data: [u8], size: u32) -> i32 = "proc_pidpath";
+    @target(os: "macos") fn responsible(pid: i32) -> i32 = "responsibility_get_pid_responsible_for_pid";
+    @target(os: "macos") fn user(uid: u32, strict: i32) -> u64 = "user_from_uid";
+    @target(os: "macos") fn filesystems(@ptr mut data: [u8], size: i32, wait: i32) -> i32 = "getfsstat";
+
+    // macOS: the device tree. Handles and objects travel as plain numbers and are released by hand.
+    @target(os: "macos") fn matching(@ptr class: [u8]) -> u64 = "IOServiceMatching";
+    @target(os: "macos") fn services(port: u32, want: u64, mut found: u32) -> i32 = "IOServiceGetMatchingServices";
+    @target(os: "macos") fn next_entry(found: u32) -> u32 = "IOIteratorNext";
+    @target(os: "macos") fn drop_entry(entry: u32) -> i32 = "IOObjectRelease";
+    @target(os: "macos") fn entry_name(entry: u32, @ptr mut data: [u8]) -> i32 = "IORegistryEntryGetName";
+    @target(os: "macos") fn property(entry: u32, key: u64, from: u64, options: u32) -> u64 = "IORegistryEntryCreateCFProperty";
+    @target(os: "macos") fn seek(
+        entry: u32, @ptr plane: [u8], key: u64, from: u64, options: u32,
+    ) -> u64 = "IORegistryEntrySearchCFProperty";
+    @target(os: "macos") fn connect(entry: u32, task: u32, kind: u32, mut port: u32) -> i32 = "IOServiceOpen";
+    @target(os: "macos") fn call(
+        port: u32, method: u32, @ptr ask: [u8], size: u64, @ptr mut answer: [u8], mut room: u64,
+    ) -> i32 = "IOConnectCallStructMethod";
+    @target(os: "macos") fn cf_text(from: u64, @ptr text: [u8], encoding: u32) -> u64 = "CFStringCreateWithCString";
+    @target(os: "macos") fn cf_read(text: u64, @ptr mut data: [u8], size: i64, encoding: u32) -> u8 = "CFStringGetCString";
+    @target(os: "macos") fn cf_find(dict: u64, key: u64) -> u64 = "CFDictionaryGetValue";
+    @target(os: "macos") fn cf_dict(from: u64, room: i64, dict: u64) -> u64 = "CFDictionaryCreateMutableCopy";
+    @target(os: "macos") fn cf_number(number: u64, kind: i64, mut value: i64) -> u8 = "CFNumberGetValue";
+    @target(os: "macos") fn cf_true(value: u64) -> u8 = "CFBooleanGetValue";
+    @target(os: "macos") fn cf_count(list: u64) -> i64 = "CFArrayGetCount";
+    @target(os: "macos") fn cf_at(list: u64, i: i64) -> u64 = "CFArrayGetValueAtIndex";
+    @target(os: "macos") fn cf_size(data: u64) -> i64 = "CFDataGetLength";
+    @target(os: "macos") fn cf_bytes(data: u64) -> u64 = "CFDataGetBytePtr";
+    @target(os: "macos") fn cf_drop(object: u64) = "CFRelease";
+    @indirect fn report1(fp: u64, a: u64) -> u64;
+    @indirect fn report2(fp: u64, a: u64, i: i32) -> u64;
+    @indirect fn report3(fp: u64, a: u64, b: u64, c: u64) -> u64;
+    @indirect fn report5(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64;
+    @indirect fn subscribe(fp: u64, a: u64, channels: u64, mut out: u64, id: u64, options: u64) -> u64;
+}

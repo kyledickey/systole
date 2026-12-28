@@ -88,7 +88,14 @@ priv struct State {
     priv chip: str = ""
 }
 
-priv fn introduce(mut s: State) needs { std.sys.Fs } {
+priv fn introduce(mut s: State) needs { std.sys.Fs, Native } {
+    if std.os.target_os() == 1u8 {
+        let name = sysctl_text("kern.hostname")
+        s.host = name[0..name.find(".") ?? name.len()].clone()
+        s.os = "macOS ${sysctl_text("kern.osproductversion")}"
+        s.chip = sysctl_text("machdep.cpu.brand_string")
+        return
+    }
     s.host = read("/proc/sys/kernel/hostname").trim()
     let kernel = read("/proc/sys/kernel/osrelease").split("-")
     for line in read("/etc/os-release").lines() {
@@ -116,9 +123,10 @@ priv fn introduce(mut s: State) needs { std.sys.Fs } {
     }
 }
 /// Names, arguments and owners are read once per process, not once per sample.
-priv fn learn(mut s: State, f: Frame) needs { std.sys.Fs } {
-    if std.os.target_os() != 0u8 { return }
+priv fn learn(mut s: State, f: Frame) needs { std.sys.Fs, Native } {
+    if std.os.target_os() == 2u8 { return }
     if s.info.len() > f.tasks.len()+6000 { s.info.clear() }
+    if std.os.target_os() == 1u8 { learn_mac(mut s, f); return }
     for t in f.tasks {
         if s.info.get_view(t.pid) is .Some(i) { if i.start == t.start && i.comm == t.name { continue } }
         let raw = read("/proc/${t.pid}/cmdline").replace("\0", " ").trim()
@@ -145,8 +153,22 @@ priv fn learn(mut s: State, f: Frame) needs { std.sys.Fs } {
         let _ = s.info.replace(t.pid, Info { start: t.start, comm: t.name.clone(), name, args, user, search })
     }
 }
-priv fn inspect(mut s: State, f: Frame) needs { std.sys.Fs } {
-    if std.os.target_os() != 0u8 { return }
+priv fn learn_mac(mut s: State, f: Frame) needs { Native } {
+    let room: Vec<u8> = []
+    for t in f.tasks {
+        if s.info.get_view(t.pid) is .Some(i) { if i.start == t.start && i.comm == t.name { continue } }
+        if room.is_empty() { room = Vec.filled<u8>(1048576, 0) }
+        let (raw, rest, uid) = mac_identity(t, mut room)
+        let name = terminal.sanitize(raw)
+        let args = terminal.sanitize(rest)
+        if !s.users.contains(uid) { s.users.insert(uid, mac_user(uid)) }
+        let user = s.users.lookup(uid) ?? "$uid"
+        let search = std.text.ascii_lower_str("$name $args $user")
+        let _ = s.info.replace(t.pid, Info { start: t.start, comm: t.name.clone(), name, args, user, search })
+    }
+}
+priv fn inspect(mut s: State, f: Frame, kept: Watch) needs { std.sys.Fs, Native } {
+    if std.os.target_os() == 2u8 { return }
     if s.focus == 5 {
         if sub(f.time_ns, s.probe.at) < 2000000000 && !s.probe.ports.is_empty() { return }
         let ports: Vec<u64> = []
@@ -162,6 +184,12 @@ priv fn inspect(mut s: State, f: Frame) needs { std.sys.Fs } {
                 if !ports.contains(port) { ports.push(port) }
             }
         }
+        if std.os.target_os() == 1u8 {
+            for l in f.links {
+                if !l.listening { open += 1; continue }
+                if !ports.contains(port_of(l.local)) { ports.push(port_of(l.local)) }
+            }
+        }
         ports.sort_by { a, b => a.cmp(b) }
         s.probe = Probe { at: f.time_ns, ports: move ports, open }
         return
@@ -173,13 +201,20 @@ priv fn inspect(mut s: State, f: Frame) needs { std.sys.Fs } {
     let same = s.probe.pid == t.pid && s.probe.start == t.start
     if same && sub(f.time_ns, s.probe.at) < 1000000000 { return }
     let b = Probe { pid: t.pid, start: t.start, at: f.time_ns }
-    for line in read("/proc/${t.pid}/io").lines() {
-        if line.starts_with("read_bytes: ") { b.read = num(line[12..line.len()]); b.io = true }
-        if line.starts_with("write_bytes: ") { b.written = num(line[13..line.len()]) }
-    }
+    if disk_use(t.pid) is .Some(io) { b.read = io.0; b.written = io.1; b.io = true }
     if same {
         b.read_rate = rate(sub(b.read, s.probe.read), sub(b.at, s.probe.at), 1000000000)
         b.write_rate = rate(sub(b.written, s.probe.written), sub(b.at, s.probe.at), 1000000000)
+    }
+    if std.os.target_os() == 1u8 {
+        let (files, folder) = mac_files(t.pid)
+        b.files = files
+        b.folder = terminal.sanitize(folder)
+        for u in f.units {
+            if kept.members.get_view(u.id) is .Some(pids) { if pids.contains(t.pid) { b.unit = u.name.clone(); break } }
+        }
+        s.probe = move b
+        return
     }
     for line in read("/proc/${t.pid}/status").lines() {
         if line.starts_with("VmSwap:") { b.swap = num(words(line.replace("\t", " "))[1])*1024 }
@@ -210,8 +245,9 @@ priv fn inspect_unit(mut s: State, frames: Vec<Frame>, w: Watch) needs {
     let f = frames[units_at(frames, s.pos)]
     for u in f.units {
         if u.id != id { continue }
-        let b = UnitProbe { id: id.clone(), at: now, logs: unit_logs(u, w, 40) }
-        if !u.path.is_empty() { members("/sys/fs/cgroup${u.path}", mut b.pids) }
+        let b = UnitProbe { id: id.clone(), at: now, logs: unit_logs(u, w, 40, true) }
+        if w.members.get_view(id) is .Some(pids) { b.pids = pids.to_owned() }
+        else if !u.path.is_empty() { members("/sys/fs/cgroup${u.path}", mut b.pids) }
         s.unit = move b
         return
     }
@@ -268,7 +304,7 @@ priv fn interactive(move frames: Vec<Frame>, cap: u64, args: Args) -> u8 needs {
     let u = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, 80, 24)
     let buf = Vec.filled<u8>(4096, 0)
     let w = if s.replay { Watch {} } else { watch() }
-    if !s.replay && std.os.target_os() == 0u8 { introduce(mut s) }
+    if !s.replay && std.os.target_os() != 2u8 { introduce(mut s) }
     let rev: u64 = 0
     let due: u64 = 0
     let hits: Vec<Hit> = []
@@ -282,7 +318,7 @@ priv fn interactive(move frames: Vec<Frame>, cap: u64, args: Args) -> u8 needs {
             s.pos = frames.len()-1
         }
         if !s.frozen {
-            inspect(mut s, frames[s.pos])
+            inspect(mut s, frames[s.pos], w)
             if s.view == 1 && s.focus == 0 { inspect_unit(mut s, frames, w) }
         }
         if s.ordered { carry_out(mut s, frames, mut w) }

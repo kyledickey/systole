@@ -165,13 +165,12 @@ priv fn process(
     let spent = t.ticks/std.num.max(1, f.hz)
     let user = ""
     if s.info.get_view(t.pid) is .Some(k) { user = k.user.clone() }
-    let born = t.start/std.num.max(1, f.hz)
     let facts: Vec<(str, str)> = [
         ("state", state_word(t.state)),
         ("user", move user),
-        ("running", age(sub(f.uptime, born))),
+        ("running", age(lifetime(f, t))),
         ("cpu time", age(spent)),
-        ("threads", "${t.threads}"),
+        ("threads", if t.threads > 0 { "${t.threads}" } else { "?" }),
         ("nice", "${t.nice}"),
     ]
     let half = w/2
@@ -189,7 +188,7 @@ priv fn process(
         }
         if y < stop && b.files > 0 {
             pair(mut g, x, y, half-1, "files", "${b.files} open", p)
-            pair(mut g, x+half, y, half-1, "swapped", units(b.swap), p)
+            if f.booted == 0 { pair(mut g, x+half, y, half-1, "swapped", units(b.swap), p) }
             y += 1
         }
         for c in f.gpus {
@@ -300,8 +299,11 @@ priv fn pane_memory(mut g: terminal.Grid, f: Frame, s: State, x: u64, top: u64, 
         )
         y += 1
     }
-    pair(mut g, x, y, w/2, "shared", " ${units(f.shared)}", p)
-    pair(mut g, x+w/2, y, w/2, "unsaved", " ${units(f.dirty)}", p)
+    let mac = f.compressed+f.wired > 0
+    let first = if mac { ("wired", f.wired) } else { ("shared", f.shared) }
+    let second = if mac { ("squeezed", f.compressed) } else { ("unsaved", f.dirty) }
+    pair(mut g, x, y, w/2, first.0, " ${units(first.1)}", p)
+    pair(mut g, x+w/2, y, w/2, second.0, " ${units(second.1)}", p)
     y += 2
     if y+1 >= end { return }
     put(mut g, x, y, w, "held by", p.dim)
@@ -347,7 +349,7 @@ priv fn pane_gpu(mut g: terminal.Grid, f: Frame, s: State, x: u64, top: u64, w: 
             x,
             y+1,
             w,
-            "vram",
+            if f.booted > 0 { "memory" } else { "vram" },
             c.used,
             std.num.max(1, c.total),
             "${units(c.used)} of ${units(c.total)}",
@@ -376,7 +378,7 @@ priv fn pane_gpu(mut g: terminal.Grid, f: Frame, s: State, x: u64, top: u64, w: 
             x+10,
             y,
             w,
-            "${c.mhz} MHz${if c.limit10 > 0 { if c.fan > 0 { "    fan ${c.fan}%" } else { "    fan off" } } else { "" }}",
+            "${c.mhz} MHz${if c.limit10 == 0 && c.watts10 > 0 { "    ${power(c.watts10)}" } else { "" }}${if c.limit10 > 0 { if c.fan > 0 { "    fan ${c.fan}%" } else { "    fan off" } } else { "" }}",
             p.fg,
         )
         y += 1
@@ -411,7 +413,7 @@ priv fn pane_disk(mut g: terminal.Grid, f: Frame, x: u64, top: u64, w: u64, end:
     }
     if y+2 >= end { return }
     put(mut g, x, y, w, "device", p.dim)
-    right(mut g, x+w-18, y, "busy", p.dim)
+    if f.booted == 0 { right(mut g, x+w-18, y, "busy", p.dim) }
     right(mut g, x+w-9, y, "read/s", p.dim)
     right(mut g, x+w, y, "write/s", p.dim)
     y += 1
@@ -419,7 +421,7 @@ priv fn pane_disk(mut g: terminal.Grid, f: Frame, x: u64, top: u64, w: u64, end:
         if y >= end { break }
         if d.a+d.b == 0 { continue }
         put(mut g, x, y, w-26, terminal.sanitize(d.name), if layered(d.name) { p.dim } else { p.fg })
-        right(mut g, x+w-18, y, "${d.busy10/10}%", if d.busy10 >= 500 { p.cpu } else { p.dim })
+        right(mut g, x+w-18, y, if f.booted > 0 { "" } else { "${d.busy10/10}%" }, if d.busy10 >= 500 { p.cpu } else { p.dim })
         right(mut g, x+w-9, y, units(d.first), if d.first > 0 { p.disk } else { p.dim })
         right(mut g, x+w, y, units(d.second), if d.second > 0 { p.disk } else { p.dim })
         y += 1

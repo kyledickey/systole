@@ -4,7 +4,7 @@ namespace systole
 priv fn bare(f: Frame) -> Frame {
     Frame {
         seq: f.seq, count: f.count, uptime: f.uptime, load: f.load.clone(), running: f.running,
-        cached: f.cached, dirty: f.dirty, shared: f.shared, vitals: f.vitals.clone(),
+        wired: f.wired, compressed: f.compressed, strain: f.strain, booted: f.booted, cached: f.cached, dirty: f.dirty, shared: f.shared, vitals: f.vitals.clone(),
         modes: f.modes.clone(), gpus: f.gpus.clone(), mounts: f.mounts.clone(), clocks: f.clocks.clone(),
         cpu_temp10: f.cpu_temp10, time_ns: f.time_ns, elapsed_ns: f.elapsed_ns, cost_us: f.cost_us,
         total: f.total, available: f.available, swap: f.swap, swap_free: f.swap_free, cpu: f.cpu.clone(),
@@ -148,7 +148,7 @@ priv fn sort_lines(mut v: Vec<Line>, key: str) {
 
 /// Everything the page needs to draw the moment `t`. Zero means now.
 priv fn scene(mut v: Server, query: Map<str, str>, control: bool) -> Scene needs {
-    std.sys.Fs, std.os.Libc, std.sys.Process,
+    std.sys.Fs, std.os.Libc, std.sys.Process, Native,
 } {
     let asked = num(query.lookup("t") ?? "")
     let text = std.text.ascii_lower_str(query.lookup("q") ?? "")
@@ -260,7 +260,7 @@ priv fn fact(label: str, value: str) -> Fact { Fact { label: label.clone(), valu
 priv fn cores_text(cpu10: u64) -> str { "${dec(cpu10)}% of a core" }
 
 priv fn opened(mut v: Server, id: str, cells: Vec<Cell>, control: bool, live: bool) -> Open needs {
-    std.sys.Fs, std.os.Libc, std.sys.Process,
+    std.sys.Fs, std.os.Libc, std.sys.Process, Native,
 } {
     let out = Open { id: id.clone() }
     let pos = v.s.pos
@@ -305,7 +305,7 @@ priv fn opened(mut v: Server, id: str, cells: Vec<Cell>, control: bool, live: bo
             v.s.pick = pid
             v.s.pick_start = num(p[2])
             v.s.probe = v.probes.remove(pid) ?? Probe {}
-            inspect(mut v.s, v.frames[pos])
+            inspect(mut v.s, v.frames[pos], v.w)
             if v.probes.len() > 32 { v.probes.clear() }
             v.probes.insert(pid, v.s.probe.clone())
         }
@@ -326,7 +326,7 @@ priv fn opened(mut v: Server, id: str, cells: Vec<Cell>, control: bool, live: bo
             "State",
             "${state_word(t.state)}, ${t.threads} ${if t.threads == 1 { "thread" } else { "threads" }}, nice ${t.nice}",
         ))
-        out.facts.push(fact("Running for", age(sub(f.uptime, t.start/std.num.max(1, f.hz)))))
+        out.facts.push(fact("Running for", age(lifetime(f, t))))
         out.facts.push(fact("Processor time", age(t.ticks/std.num.max(1, f.hz))))
         let b = v.s.probe
         if live && b.pid == pid {
@@ -415,11 +415,11 @@ priv fn opened(mut v: Server, id: str, cells: Vec<Cell>, control: bool, live: bo
             let running = !u.path.is_empty()
             if running {
                 out.facts.push(fact("Processor", cores_text(u.cpu10)))
-                out.facts.push(fact("Memory", "${units(u.memory)} with file cache"))
+                out.facts.push(fact("Memory", if v.w.members.contains(key) { units(u.memory) } else { "${units(u.memory)} with file cache" }))
                 out.facts.push(fact("Disk", "${units(u.read)}/s read, ${units(u.write)}/s written"))
                 out.facts.push(fact("Tasks", "${u.pids}"))
             }
-            if control && (u.kind == "container" || u.id.ends_with(".service")) {
+            if control && (steerable(u)) {
                 out.buttons = if running { ["restart", "stop"] } else { ["start"] }
             }
         }

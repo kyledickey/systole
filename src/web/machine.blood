@@ -51,12 +51,13 @@ priv fn overview_html(u: Ui, s: Scene, f: Frame, now: Frame) -> str {
     for g in f.gpus {
         let body = gauge_html("Busy", g.busy10, 1000, percent(g.busy10), "gpu")
         if g.total > 0 {
-            body.push(gauge_html("Video memory", g.used, g.total, "${units(g.used)} of ${units(g.total)}", "gpu"))
+            body.push(gauge_html(if f.booted > 0 { "Memory in use" } else { "Video memory" }, g.used, g.total, "${units(g.used)} of ${units(g.total)}", "gpu"))
         }
         if g.watts10 > 0 && g.limit10 > 0 {
             body.push(gauge_html("Power", g.watts10, g.limit10, "${g.watts10/10} of ${g.limit10/10} W", "gpu"))
         }
         let bits: Vec<str> = []
+        if g.watts10 > 0 && g.limit10 == 0 { bits.push(power(g.watts10)) }
         if g.temp10 > 0 { bits.push("${g.temp10/10}°C") }
         if g.mhz > 0 { bits.push("${g.mhz} MHz") }
         if g.fan > 0 { bits.push("fan ${g.fan}%") }

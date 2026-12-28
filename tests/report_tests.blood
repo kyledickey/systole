@@ -47,7 +47,8 @@ test "every command has help and known options" {
     }
 }
 test "a measured command counts its children and grandchildren but not strangers" {
-    provide { std.sys.MemFs } {
+    provide { std.Unsafe } {
+    provide { std.sys.MemFs, Native } {
         let all: Vec<Member> = []
         let f = Frame { time_ns: 5, tasks: [
             Task { pid: 12, start: 1, parent: 11, name: "cc", ticks: 7, rss: 30 },
@@ -63,6 +64,7 @@ test "a measured command counts its children and grandchildren but not strangers
         }
         assert follow(mut all, g, 10) == (2, 40, 1)
         assert all.len() == 3
+    }
     }
 }
 test "comparisons read as words and ignore noise" {

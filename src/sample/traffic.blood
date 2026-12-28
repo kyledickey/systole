@@ -15,11 +15,16 @@ priv struct Socket {
     priv up: u64 = 0
 }
 
+/// macOS keeps the interface number inside link-local addresses, where it is not part of the address.
+priv fn v6_top(b: [u8], at: u64) -> u64 {
+    let hi = std.bytes.load_u64_be(b, at)
+    if b[at] == 254 && b[at+1] & 192 == 128 { hi & 0xffff0000ffffffff } else { hi }
+}
 priv fn address(b: [u8], at: u64, v6: bool) -> str {
     if v6 {
         let mapped = std.bytes.load_u64_le(b, at) == 0 && std.bytes.load_u32_le(b, at+8) == 0xffff0000
         if !mapped {
-            let ip = std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(b, at), lo: std.bytes.load_u64_be(b, at+8) }
+            let ip = std.sys.Ipv6Addr { hi: v6_top(b, at), lo: std.bytes.load_u64_be(b, at+8) }
             return "[${ip.text()}]"
         }
         return address(b, at+12, false)
@@ -71,6 +76,7 @@ priv fn parse_sockets(b: [u8], mut out: Vec<Socket>) -> bool {
 /// Every TCP socket in this network namespace, straight from the kernel. No privileges needed.
 priv fn tcp_sockets(mut w: Watch) -> Vec<Socket> needs { Native } {
     let out: Vec<Socket> = []
+    if std.os.target_os() == 1u8 { return mac_sockets() }
     if std.os.target_os() == 0u8 {
         if w.netlink < 0 { w.netlink = Native.socket(16, 524291, 4) }
         if w.netlink < 0 { return out }
@@ -120,7 +126,8 @@ priv fn traffic_by_process(mut f: Frame, prev: Frame, mut w: Watch) needs { std.
     } else {
         let socks = tcp_sockets(mut w)
         let lost = false
-        for s in socks { if !w.owners.contains(s.inode) && !w.strangers.contains(s.inode) { lost = true } }
+        // macOS names the owner along with the socket.
+        for s in socks { if s.link.pid == 0 && !w.owners.contains(s.inode) && !w.strangers.contains(s.inode) { lost = true } }
         if lost && (w.hunted == 0 || sub(f.time_ns, w.hunted) >= 2000000000) {
             hunt(mut w)
             w.hunted = f.time_ns
@@ -131,7 +138,7 @@ priv fn traffic_by_process(mut f: Frame, prev: Frame, mut w: Watch) needs { std.
         let ns = sub(f.time_ns, prev.link_ns)
         let now: Map<u64, Tally> = Map.new()
         for s in mut socks {
-            s.link.pid = w.owners.lookup(s.inode) ?? 0
+            s.link.pid = w.owners.lookup(s.inode) ?? s.link.pid
             now.insert(s.inode, Tally { down: s.down, up: s.up })
             // A socket opened since the last look moved all of its bytes in between.
             let old = w.tallies.lookup(s.inode) ?? Tally { down: 0, up: 0 }

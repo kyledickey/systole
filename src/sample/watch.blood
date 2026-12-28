@@ -19,15 +19,35 @@ priv struct Watch {
     priv containers: Vec<DockerEntry> = []
     priv running: str = ""
     priv asked: u64 = 0
+
+    // macOS only from here.
+    priv meter: Meter = Meter {}
+    priv thermal: Thermal = Thermal {}
+    priv others: Map<u64, Stranger> = Map.new()
+    priv others_ns: u64 = 0
+    priv domain: str = ""
+    /// Which entry of `groups` a job's first process stands for, and when that process started once it was seen.
+    priv heads: Map<u64, (u64, u64)> = Map.new()
+    /// The processes of each service, by its id.
+    priv members: Map<str, Vec<u64>> = Map.new()
+    /// Start time, bytes read and bytes written of each process at the last look.
+    priv disk: Map<u64, (u64, u64, u64)> = Map.new()
+    /// When each container last said what it uses, and which one to ask first next time.
+    priv heard: Map<str, u64> = Map.new()
+    priv turn: u64 = 0
+    priv missed: u64 = 0
 }
-priv fn watch() -> Watch needs { Native } { Watch { gpu: open_gpu() } }
+priv fn watch() -> Watch needs { Native } { Watch { gpu: open_gpu(), meter: open_meter(), thermal: open_thermal() } }
 
 /// One complete sample, with rates measured against the previous one.
-priv fn observe(mut w: Watch, prev: Frame) -> Frame needs { std.sys.Fs, std.sys.Env, std.os.Libc, Native } {
+priv fn observe(mut w: Watch, prev: Frame) -> Frame needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, Native,
+} {
     let f = collect()
     if prev.time_ns != 0 { measure(mut f, prev) }
-    extras(mut f, prev, w.gpu)
-    if std.os.target_os() == 0u8 {
+    if std.os.target_os() == 1u8 { strangers(mut f, mut w) }
+    extras(mut f, prev, mut w)
+    if std.os.target_os() != 2u8 {
         traffic_by_process(mut f, prev, mut w)
         units_of(mut f, prev, mut w)
     }

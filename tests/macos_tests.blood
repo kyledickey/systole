@@ -1,0 +1,276 @@
+namespace systole
+
+// The macOS readers take plain bytes and text, so these run on every platform.
+
+priv fn blank(n: u64) -> Vec<u8> { Vec.filled<u8>(n, 0) }
+priv fn write_text(mut b: Vec<u8>, at: u64, t: str) { for i in 0..t.len() { b[at+i] = t.byte(i) } }
+
+test "a Mac without per-core readings still draws" {
+    let f = Frame { cores: 11, total: 1000, cpu: [Counter { name: "cpu", a: 1, b: 1, first: 500 }] }
+    f.vitals = vitals(f)
+    let frames: Vec<Frame> = [move f]
+    let s = State {}
+    for focus in 0u64..6 {
+        s.focus = focus
+        let hits: Vec<Hit> = []
+        let _ = screen(150, 45, frames, s, mut hits)
+        assert !hits.is_empty()
+    }
+}
+test "a Mac process with and without its usage" {
+    let b = blank(232)
+    b.put_u32_le(4, 2)
+    b.put_u32_le(12, 700)
+    b.put_u32_le(16, 1)
+    write_text(mut b, 48, "WindowServer")
+    b.put_u32_le(116, 4294967291)
+    b.put_u32_le(120, 10)
+    b.put_u32_le(128, 5)
+    b.put_u32_le(144, 4096)
+    b.put_u32_le(152, 30)
+    b.put_u32_le(160, 12)
+    b.put_u32_le(220, 9)
+    b.put_u32_le(224, 1)
+    let t = parse_mac_task(b.view_of())
+    assert t.pid == 700 && t.parent == 1 && t.name == "WindowServer" && t.nice == -5
+    assert t.start == 10000005 && t.rss == 4096 && t.ticks == 42 && t.threads == 9 && t.state == "R"
+    write_text(mut b, 64, "a longer name")
+    b.put_u32_le(4, 5)
+    let z = parse_mac_task(b.view_of())
+    assert z.name == "a longer name" && z.state == "Z"
+    let f = Frame { uptime: 100, booted: 4000005 }
+    assert lifetime(f, t) == 94
+}
+test "another user's process comes without usage" {
+    let b = blank(1296)
+    b.put_u32_le(648, 10)
+    b.put_u32_le(656, 7)
+    b[684] = 2
+    b.put_u32_le(688, 399)
+    b[890] = 236
+    write_text(mut b, 891, "WindowServer")
+    b.put_u32_le(1208, 1)
+    let t = parse_mac_entry(b.view_of(), 648)
+    assert t.pid == 399 && t.parent == 1 && t.name == "WindowServer" && t.start == 10000007
+    assert t.nice == -20 && t.state == "S" && t.rss == 0
+}
+test "ps lines with minutes, hours and days" {
+    let l = parse_ps("    1   7824 230:18.36\n  326  10752 1:02:03.50\n bad line\n 9 1 2-00:00:01.00\n")
+    assert l.len() == 3
+    assert l[0] == (1, 8011776, 1381836)
+    assert l[1].2 == 372350
+    assert l[2].2 == 17280100
+}
+test "load averages keep two decimals" {
+    let b = blank(24)
+    b.put_u32_le(0, 4147)
+    b.put_u32_le(4, 2048)
+    b.put_u32_le(8, 0)
+    b.put_u32_le(16, 2048)
+    assert parse_load(b.view_of()) == "2.02  1.00  0.00"
+    assert parse_load(blank(3).view_of()) == ""
+}
+test "interfaces skip loopback and silent ports" {
+    let all: Vec<u8> = []
+    for n in [("lo0", 5u32), ("en0", 700), ("gif0", 0)] {
+        let b = blank(180)
+        b[0] = 180
+        b[3] = 18
+        b.put_u32_le(96, n.1)
+        b[165] = n.0.len().to_u8()
+        write_text(mut b, 168, n.0)
+        for x in b { all.push(x) }
+    }
+    let got = parse_interfaces(all.view_of())
+    assert got.len() == 1 && got[0].name == "en0" && got[0].a == 700
+    // A message cut short is dropped, not read past.
+    assert parse_interfaces(all.view_of()[0..300]).is_empty()
+}
+test "a 32 bit traffic counter starting over is not a reset" {
+    assert grown(1000, 4294967000) == 1296
+    assert grown(1000, 5000) == 0
+    assert grown(9000, 5000) == 4000
+    // Only the traffic counters of macOS are that short. Elsewhere a smaller number means a new device.
+    let was = Frame { time_ns: 1, networks: [Counter { name: "en0", a: 4294967000, b: 0 }] }
+    let f = Frame { time_ns: 1000000001, networks: [Counter { name: "en0", a: 1000, b: 0 }] }
+    measure(mut f, was)
+    assert f.networks[0].first == 0
+    f.booted = 1
+    measure(mut f, was)
+    assert f.networks[0].first == 1296
+}
+test "Mac sockets carry their owner, bytes and delay" {
+    let b = blank(24+104+104+136+208)
+    let p: u64 = 24
+    b.put_u32_le(p, 104)
+    b.put_u32_le(p+4, 16)
+    b[p+16] = 1
+    b[p+17] = 187
+    b[p+18] = 0x1f
+    b[p+19] = 0x90
+    b.put_u32_le(p+28, 77)
+    b[p+44] = 1
+    b.put_u32_le(p+60, 0x01010101)
+    b.put_u32_le(p+76, 0x0200000a)
+    p += 104
+    b.put_u32_le(p, 104)
+    b.put_u32_le(p+4, 1)
+    b.put_u32_le(p+64, 501)
+    b.put_u32_le(p+68, 4242)
+    p += 104
+    b.put_u32_le(p, 136)
+    b.put_u32_le(p+4, 8)
+    b.put_u32_le(p+16, 100)
+    b.put_u32_le(p+32, 20)
+    b.put_u32_le(p+48, 5)
+    p += 136
+    // 204 bytes, padded to 208.
+    b.put_u32_le(p, 204)
+    b.put_u32_le(p+4, 32)
+    b.put_u32_le(p+36, 4)
+    b.put_u32_le(p+136, 320)
+    let got = parse_pcbs(b.view_of())
+    assert got.len() == 1
+    let s = got[0]
+    assert s.inode == 77 && s.uid == 501 && s.down == 105 && s.up == 20
+    assert s.link.pid == 4242 && s.link.local == "10.0.0.2:8080" && s.link.remote == "1.1.1.1:443"
+    assert s.link.rtt_us == 10000 && !s.link.listening && !s.loops
+    b.put_u32_le(p+36, 1)
+    assert parse_pcbs(b.view_of())[0].link.listening
+    b.put_u32_le(p+36, 10)
+    assert parse_pcbs(b.view_of()).is_empty()
+    assert parse_pcbs(b.view_of()[0..200]).is_empty()
+}
+test "link-local addresses lose the interface number" {
+    let b = blank(16)
+    b[0] = 254
+    b[1] = 128
+    b[3] = 14
+    b[15] = 1
+    assert address(b.view_of(), 0, true) == "[fe80::1]"
+}
+test "arguments of a Mac process" {
+    let b = blank(60)
+    b.put_u32_le(0, 3)
+    write_text(mut b, 4, "/bin/x")
+    write_text(mut b, 12, "x")
+    write_text(mut b, 14, "a b")
+    write_text(mut b, 18, "-c")
+    write_text(mut b, 21, "SECRET=environment")
+    let got = parse_arguments(b.view_of())
+    assert got.len() == 3 && got[1] == "a b" && got[2] == "-c"
+    assert parse_arguments(b.view_of()[0..2]).is_empty()
+    // As the kernel lays out execve("/bin/sleep", ["", "20"], ["SECRET=environment"]).
+    let e = blank(60)
+    e.put_u32_le(0, 2)
+    write_text(mut e, 4, "/bin/sleep")
+    write_text(mut e, 21, "20")
+    write_text(mut e, 24, "SECRET=environment")
+    let odd = parse_arguments(e.view_of())
+    assert odd.len() == 2 && odd[0] == "" && odd[1] == "20"
+    // A path that fills its eight bytes has a full eight of padding only when it needs one.
+    for n in [7u64, 8] {
+        let c = blank(60)
+        c.put_u32_le(0, 1)
+        write_text(mut c, 4, if n == 7 { "/bin/ab" } else { "/bin/abc" })
+        let at: u64 = if n == 7 { 12 } else { 20 }
+        write_text(mut c, at, "ab")
+        write_text(mut c, at+3, "SECRET=environment")
+        let got = parse_arguments(c.view_of())
+        assert got.len() == 1 && got[0] == "ab"
+    }
+}
+test "volumes the Finder hides are left out" {
+    let all: Vec<u8> = []
+    for v in [("/", "/dev/disk3s1", 1048577u32), ("/System/Volumes/VM", "/dev/disk3s6", 1048576),
+        ("/Volumes/Installer", "/dev/disk9", 1), ("/Volumes/Backup", "/dev/disk4s1", 0), ("/net", "auto", 0)] {
+        let b = blank(2168)
+        b.put_u32_le(0, 4096)
+        b.put_u32_le(8, 100)
+        b.put_u32_le(16, 25)
+        b.put_u32_le(64, v.2)
+        write_text(mut b, 72, "apfs")
+        write_text(mut b, 88, v.0)
+        write_text(mut b, 1112, v.1)
+        for x in b { all.push(x) }
+    }
+    let got = parse_volumes(all.view_of())
+    assert got.len() == 2 && got[0].path == "/" && got[1].path == "/Volumes/Backup"
+    assert got[0].used == 307200 && got[0].total == 409600 && got[0].kind == "apfs"
+}
+test "speeds, power and heat of Apple silicon" {
+    let b = blank(24)
+    b.put_u32_le(8, 600000000)
+    b.put_u32_le(16, 4056000000)
+    assert parse_speeds(b.view_of()) == [600, 4056]
+    b.put_u32_le(8, 1020000)
+    b.put_u32_le(16, 4512000)
+    assert parse_speeds(b.view_of()) == [1020, 4512]
+    let states: Vec<(str, u64)> = [("IDLE", 900000), ("V0P1", 1000), ("V1P0", 3000)]
+    assert pace(states, [1000, 2000]) == 1750
+    assert pace([("IDLE", 5000), ("V0P1", 0)], [1000, 2000]) == 1000
+    assert pace(states, []) == 0
+    assert watts(10298, "mJ", 500000000) == 205
+    assert watts(340405662, "nJ", 1000000000) == 3
+    // 42.5, -1 and not a number.
+    assert tenths(0x422a0000) == 425
+    assert tenths(0xbf800000) == 0
+    assert tenths(0x7fc00000) == 0
+}
+test "launchd jobs in both of its formats" {
+    let short = parse_jobs("PID\tStatus\tLabel\n645\t0\tcom.apple.Finder\n-\t78\tMail Bridge\n")
+    assert short.len() == 2 && short[0].0 == 645 && short[0].1 == "com.apple.Finder"
+    assert short[1].0 == 0 && short[1].1 == "Mail Bridge"
+    let long = parse_jobs("system = {\n\tpid = 1 of 1\n\tservices = {\n\t\t       0      - \tcom.apple.off\n\t\t     406      - \tcom.apple.runningboardd\n\t}\n\tendpoints = {\n\t\t 5 6 no\n\t}\n}\n")
+    assert long.len() == 2 && long[0].0 == 0 && long[1].0 == 406 && long[1].1 == "com.apple.runningboardd"
+    let u = job_unit("gui/501", "homebrew.mxcl.postgresql@17")
+    assert u.id == "user:homebrew.mxcl.postgresql@17" && u.name == "postgresql@17" && steerable(u)
+    assert !steerable(job_unit("system", "com.apple.mds"))
+}
+test "a stopped launchd job can be started" {
+    let u = job_unit("gui/501", "user:odd name")
+    assert job_target(u, "") == "gui/501/user:odd name"
+    u.path = ""
+    assert steerable(u) && job_target(u, "gui/501") == "gui/501/user:odd name"
+    let d = job_unit("system", "org.cups.cupsd")
+    d.path = ""
+    assert !steerable(d) && job_target(d, "gui/501") == "system/org.cups.cupsd"
+    assert listed("com.linear.worker") && !listed("com.apple.idle") && !listed("application.x.1")
+}
+test "a reused pid does not inherit a launchd job" {
+    let heads: Map<u64, (u64, u64)> = Map.new()
+    heads.insert(10, (3, 0))
+    let f = Frame { tasks: [Task { pid: 10, name: "x", rss: 0, ticks: 0, start: 500 }] }
+    assert current(f, mut heads).lookup(10) == .Some(3)
+    assert current(f, mut heads).lookup(10) == .Some(3)
+    f.tasks[0].start = 900
+    assert current(f, mut heads).lookup(10) == .None
+}
+test "a helper counts towards its app, and a child towards its parent's job" {
+    let heads: Map<u64, u64> = Map.new()
+    heads.insert(10, 0)
+    heads.insert(20, 1)
+    let parents: Map<u64, u64> = Map.new()
+    for p in [(11u64, 10u64), (12, 11), (30, 1), (40, 40)] { parents.insert(p.0, p.1) }
+    assert job_of(10, heads, parents, 20) == 0
+    assert job_of(12, heads, parents, 0) == 0
+    assert job_of(30, heads, parents, 20) == 1
+    assert job_of(30, heads, parents, 30) == NONE
+    assert job_of(40, heads, parents, 0) == NONE
+}
+test "container usage from its engine" {
+    let c = DockerEntry { id: "abc", names: ["/db"], status: "Up 2 hours" }
+    let text = "{\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":5000,\"x\":1}},\"memory_stats\":{\"usage\":9},\"pids_stats\":{\"current\":3},\"blkio_stats\":{\"io_service_bytes_recursive\":[{\"major\":8,\"op\":\"Read\",\"value\":7}]}}"
+    let .Some(u) = engine_unit(std.bytes.of_str(text).view_of(), c) else { assert false; return }
+    assert u.name == "db" && u.cpu_us == 5 && u.memory == 9 && u.pids == 3 && u.a == 7
+    let idle = std.bytes.of_str("{\"blkio_stats\":{\"io_service_bytes_recursive\":null}}")
+    assert engine_unit(idle.view_of(), c).is_some()
+}
+test "memory pressure on a Mac is what the system says it is" {
+    let f = Frame { total: 1000, available: 30, strain: 1, elapsed_ns: 1, time_ns: 5 }
+    let calm: Vec<Frame> = [f.clone()]
+    for d in diagnose(calm, 0) { assert d.area != "memory" }
+    f.strain = 4
+    let found = diagnose([move f], 0)
+    assert found.any({ d => d.area == "memory" && d.level == 3 })
+}

@@ -1,0 +1,310 @@
+namespace systole
+
+priv fn ask_program(argv: Vec<str>, seconds: u64) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let c = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut c, argv[i]) }
+    std.sys.timeout(mut c, seconds*1000000000)
+    .Some(std.sys.Process.run_status(c) ?? return .None)
+}
+
+/// Jobs from `launchctl list` or `launchctl print system`: a pid, a status and a label on each line. The pid is 0
+/// for a job that is not running.
+priv fn parse_jobs(text: str) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    // The long form has other lists before and after the one of services.
+    let long = text.contains("services = {")
+    let on = !long
+    for line in text.lines() {
+        if long && line.trim() == "services = {" { on = true; continue }
+        if long && on && line.trim() == "}" { break }
+        if !on { continue }
+        // Labels may contain spaces, but a tab always comes before them.
+        let cut = std.text.rfind(line, "\t") ?? continue
+        let front = line[0..cut].clone()
+        let w = words(front.replace("\t", " "))
+        if w.len() < 2 || (w[0] != "-" && !digits(w[0])) { continue }
+        out.push((num(w[0]), line[cut+1..line.len()].trim().clone()))
+    }
+    out
+}
+/// Whether a stopped job is worth a row. macOS keeps hundreds of its own ready, and an app is not a service.
+priv fn listed(label: str) -> bool { !label.starts_with("com.apple.") && !label.starts_with("application.") }
+/// What launchctl calls a job, running or not.
+priv fn job_target(u: Unit, domain: str) -> str {
+    if !u.path.is_empty() { return u.path.clone() }
+    let cut = u.id.find(":") ?? return u.id.clone()
+    "${if u.id.starts_with("system:") { "system" } else { domain }}/${u.id[cut+1..u.id.len()]}"
+}
+/// `domain` is the launchd one, such as gui/501 or system. Apps get the name of their process later.
+priv fn job_unit(domain: str, label: str) -> Unit {
+    let system = domain == "system"
+    let app = label.starts_with("application.")
+    let name = label.clone()
+    for prefix in ["com.apple.", "homebrew.mxcl."] {
+        if name.starts_with(prefix) { name = name[prefix.len()..name.len()].clone() }
+    }
+    Unit {
+        id: "${if system { "system" } else { "user" }}:$label",
+        name,
+        kind: if app { "app" } else if system { "service" } else { "user service" },
+        path: "$domain/$label",
+    }
+}
+
+@derive(std.Json, Copy)
+priv struct EngineTime { priv total_usage: u64 = 0 }
+@derive(std.Json, Copy)
+priv struct EngineCpu { priv cpu_usage: EngineTime = EngineTime {} }
+@derive(std.Json, Copy)
+priv struct EngineMemory { priv usage: u64 = 0 }
+@derive(std.Json, Copy)
+priv struct EnginePids { priv current: u64 = 0 }
+@derive(std.Json)
+priv struct EngineIo {
+    priv op: str = ""
+    priv value: u64 = 0
+}
+@derive(std.Json)
+priv struct EngineDisk { priv io_service_bytes_recursive: Option<Vec<EngineIo>> = .None }
+@derive(std.Json)
+priv struct EngineStats {
+    priv cpu_stats: EngineCpu = EngineCpu {}
+    priv memory_stats: EngineMemory = EngineMemory {}
+    priv pids_stats: EnginePids = EnginePids {}
+    priv blkio_stats: EngineDisk = EngineDisk {}
+}
+/// Containers live in a virtual machine here, so only their engine can say what they use.
+priv fn engine_unit(body: [u8], c: DockerEntry) -> Option<Unit> {
+    let s = std.json.decode_bytes<EngineStats>(body) ?? return .None
+    let u = Unit {
+        id: "container:${c.id}",
+        name: container_name(c),
+        kind: "container",
+        state: c.status.clone(),
+        image: c.image.clone(),
+        path: "engine",
+        cpu_us: s.cpu_stats.cpu_usage.total_usage/1000,
+        memory: s.memory_stats.usage,
+        pids: s.pids_stats.current,
+    }
+    if s.blkio_stats.io_service_bytes_recursive is .Some(list) {
+        for l in list {
+            if std.text.ascii_lower_str(l.op) == "read" { u.a += l.value }
+            if std.text.ascii_lower_str(l.op) == "write" { u.b += l.value }
+        }
+    }
+    .Some(u)
+}
+
+/// Which job each process belongs to: its own, that of the app it works for, or that of whoever started it.
+priv fn job_of(pid: u64, heads: Map<u64, u64>, parents: Map<u64, u64>, sponsor: u64) -> u64 {
+    if heads.lookup(pid) is .Some(i) { return i }
+    if heads.lookup(sponsor) is .Some(i) { return i }
+    let at = pid
+    for _ in 0..32 {
+        at = parents.lookup(at) ?? return NONE
+        if heads.lookup(at) is .Some(i) { return i }
+    }
+    NONE
+}
+/// The jobs whose first process is still the one launchd named. A pid that now belongs to a newer process is not.
+priv fn current(f: Frame, mut heads: Map<u64, (u64, u64)>) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    for t in f.tasks {
+        let h = heads.lookup(t.pid) ?? continue
+        if h.1 == 0 { heads.insert(t.pid, (h.0, t.start)) } else if h.1 != t.start { continue }
+        out.insert(t.pid, h.0)
+    }
+    out
+}
+/// Rates of a container since `was`, `ns` earlier.
+priv fn engine_rates(mut u: Unit, was: Unit, ns: u64) {
+    u.cpu10 = rate(sub(u.cpu_us, was.cpu_us), ns, 1000000)
+    u.read = rate(sub(u.a, was.a), ns, 1000000000)
+    u.write = rate(sub(u.b, was.b), ns, 1000000000)
+}
+/// Asks the engine about each running container. All of them share 300 ms, so that a stuck engine cannot freeze the
+/// monitor. Those left out keep their last reading and go first next time.
+priv fn engine_units(mut f: Frame, prev: Frame, mut w: Watch) needs { std.os.Libc } {
+    let before: Map<str, u64> = Map.new()
+    for i in 0..prev.units.len() { before.insert(prev.units[i].id.clone(), i) }
+    let due = std.perf.now_ns()+300000000
+    let n = w.containers.len()
+    let first = w.turn
+    let heard: Map<str, u64> = Map.new()
+    for k in 0..n {
+        let at = (first+k)%n
+        let c = w.containers[at].clone()
+        let state = if c.status.is_empty() { c.state.clone() } else { c.status.clone() }
+        let u = Unit {
+            id: "container:${c.id}", name: container_name(c), kind: "container", state, image: c.image.clone(),
+        }
+        if c.state != "running" { f.units.push(move u); continue }
+        u.path = "engine"
+        let since = w.heard.lookup(c.id) ?? 0
+        let old = before.lookup(u.id) ?? NONE
+        let left = sub(due, std.perf.now_ns())/1000000
+        let fresh: Option<Unit> = .None
+        if left > 0 {
+            w.turn = (at+1)%n
+            // Half of what is left, so that one stuck container still leaves time for the others.
+            let wait = std.num.max(1, std.num.min(left, std.num.max(100, left/2)))
+            if docker(w.engine, "GET", "/containers/${c.id}/stats?stream=false&one-shot=true", wait) is .Some(body) {
+                fresh = engine_unit(body.view_of(), c)
+            }
+        }
+        if fresh is .Some(got) {
+            let now = std.perf.now_ns()
+            if since != 0 && old != NONE { engine_rates(mut got, prev.units[old], sub(now, since)) }
+            heard.insert(c.id.clone(), now)
+            f.units.push(got.clone())
+            continue
+        }
+        if since != 0 && old != NONE {
+            let was = prev.units[old]
+            u.cpu_us = was.cpu_us
+            u.cpu10 = was.cpu10
+            u.memory = was.memory
+            u.pids = was.pids
+            u.a = was.a
+            u.b = was.b
+            u.read = was.read
+            u.write = was.write
+            heard.insert(c.id.clone(), since)
+        }
+        f.units.push(move u)
+    }
+    w.heard = move heard
+}
+priv fn launchd_units(mut f: Frame, prev: Frame, mut w: Watch) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, Native,
+} {
+    if std.os.target_os() != 1u8 { return }
+    if w.walked == 0 || w.stale || sub(f.time_ns, w.walked) >= 6000000000 {
+        if w.domain.is_empty() {
+            let b = Vec.filled<u8>(256, 0)
+            let _ = Native.info(Native.self_pid(), 3, 0, mut b.items.slice_mut(0, 256), 256)
+            // Someone connected over ssh has jobs of their own, apart from those of the desktop.
+            let desk = if ask_program(["/bin/launchctl", "managername"], 2) is .Some(r) { r.stdout.trim() == "Aqua" } else { true }
+            w.domain = "${if desk { "gui" } else { "user" }}/${std.bytes.load_u32_le(b.view_of(), 20)}"
+        }
+        w.groups.clear()
+        w.heads.clear()
+        for domain in ["system", w.domain.clone()] {
+            let argv: Vec<str> = if domain == "system" {
+                ["/bin/launchctl", "print", "system"]
+            } else {
+                ["/bin/launchctl", "list"]
+            }
+            let r = ask_program(argv, 2) ?? continue
+            for j in parse_jobs(r.stdout) {
+                if j.0 == 0 && !listed(j.1) { continue }
+                if j.0 > 0 { w.heads.insert(j.0, (w.groups.len(), 0)) }
+                w.groups.push(job_unit(domain, j.1))
+            }
+        }
+        if w.asked == 0 || w.stale || sub(f.time_ns, w.asked) >= 12000000000 {
+            let _ = containers(mut w)
+            w.asked = f.time_ns
+        }
+        w.walked = f.time_ns
+        w.stale = false
+    }
+    let parents: Map<u64, u64> = Map.new()
+    for t in f.tasks { parents.insert(t.pid, t.parent) }
+    let heads = current(f, mut w.heads)
+    let list = w.groups.clone()
+    let held: Vec<Vec<u64>> = []
+    for _ in list { held.push([]) }
+    let disk: Map<u64, (u64, u64, u64)> = Map.new()
+    let ns = sub(f.time_ns, prev.unit_ns)
+    for t in f.tasks {
+        let i = job_of(t.pid, heads, parents, std.num.max(Native.responsible(t.pid.to_i32()), 0).to_u64())
+        if i == NONE { continue }
+        if list[i].kind == "app" && heads.lookup(t.pid) is .Some(_) { list[i].name = t.name.clone() }
+        list[i].cpu10 += t.load10
+        list[i].memory += t.rss
+        list[i].pids += 1
+        held[i].push(t.pid)
+        let .Some(io) = disk_use(t.pid) else { continue }
+        disk.insert(t.pid, (t.start, io.0, io.1))
+        list[i].a += io.0
+        list[i].b += io.1
+        if w.disk.lookup(t.pid) is .Some(old) {
+            if prev.unit_ns != 0 && old.0 == t.start {
+                list[i].read += rate(sub(io.0, old.1), ns, 1000000000)
+                list[i].write += rate(sub(io.1, old.2), ns, 1000000000)
+            }
+        }
+    }
+    w.disk = move disk
+    w.members.clear()
+    for i in 0..list.len() {
+        if held[i].is_empty() {
+            let u = list[i].clone()
+            if !listed(u.id[(u.id.find(":") ?? 0)+1..u.id.len()]) { continue }
+            u.state = "stopped"
+            u.path = ""
+            f.units.push(move u)
+            continue
+        }
+        w.members.insert(list[i].id.clone(), held[i].clone())
+        f.units.push(list[i].clone())
+    }
+    engine_units(mut f, prev, mut w)
+}
+
+/// `quick` is for a pane that is redrawn all the time. Searching the system log takes seconds.
+priv fn job_logs(u: Unit, domain: str, lines: u64, quick: bool) -> Vec<str> needs { std.sys.Process } {
+    let files: Vec<str> = []
+    let pid: u64 = 0
+    if ask_program(["/bin/launchctl", "print", job_target(u, domain)], 2) is .Some(r) {
+        for line in r.stdout.lines() {
+            let t = line.trim()
+            if pid == 0 && t.starts_with("pid = ") { pid = num(t[6..t.len()]) }
+            for k in ["stdout path = ", "stderr path = "] {
+                if !t.starts_with(k) { continue }
+                let path = t[k.len()..t.len()].clone()
+                if path != "/dev/null" && !files.contains(path) { files.push(path) }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for path in files {
+        let r = ask_program(["/usr/bin/tail", "-n", "$lines", path.clone()], 2) ?? continue
+        for l in r.stdout.lines() { if !l.trim().is_empty() { out.push(terminal.sanitize(l)) } }
+    }
+    if !out.is_empty() { return out.slice(sub(out.len(), lines), out.len()) }
+    if quick { return ["Run systole logs ${u.name}"] }
+    if pid == 0 { return ["${u.name} is not running"] }
+    let r = ask_program(
+        ["/usr/bin/log", "show", "--last", "10m", "--style", "compact", "--predicate", "processID == $pid"], 30,
+    ) ?? return ["The system log did not answer"]
+    for l in r.stdout.lines() { if !l.trim().is_empty() && !l.starts_with("Timestamp ") { out.push(terminal.sanitize(l)) } }
+    out.slice(sub(out.len(), lines), out.len())
+}
+priv fn job_action(u: Unit, domain: str, verb: str) -> str needs { std.sys.Process } {
+    let target = job_target(u, domain)
+    let argv: Vec<str> = match verb {
+        "stop" => ["/bin/launchctl", "kill", "SIGTERM", target],
+        "start" => ["/bin/launchctl", "kickstart", target],
+        _ => ["/bin/launchctl", "kickstart", "-k", target],
+    }
+    let r = ask_program(argv, 5) ?? return "launchctl did not answer"
+    if r.status == (std.sys.Exit.Code { code: 0 }) {
+        return match verb {
+            "stop" => if u.kind == "app" {
+                "Stopping ${u.name}"
+            } else {
+                "Stopping ${u.name}. launchd starts it again if it is meant to stay running"
+            },
+            "start" => "Starting ${u.name}",
+            _ => "Restarting ${u.name}",
+        }
+    }
+    let why = r.stderr.lines()
+    if u.id.starts_with("system:") {
+        return "Not permitted. ${u.name} is a system service, so use sudo ${std.text.join(argv, " ").replace("/bin/", "")}"
+    }
+    if why.is_empty() { "launchctl failed" } else { terminal.sanitize(why[0]) }
+}

@@ -168,7 +168,11 @@ priv fn entry_table(
         let why = if !s.query.is_empty() {
             "Nothing matches. Esc clears the filter."
         } else if services {
-            "No control groups to read. Services need Linux with cgroup v2."
+            if std.os.target_os() == 0u8 {
+                "No control groups to read. Services need cgroup v2."
+            } else {
+                "No services seen yet."
+            }
         } else {
             "No connections seen yet."
         }
@@ -267,7 +271,7 @@ priv fn pane_unit(
         let cpu = history(frames, last, s.zoom, w, { fr => line[fr.seq-first] })
         bold(mut g, x, y, w, "${dec(u.cpu10)}%", p.cpu)
         put(mut g, x+8, y, 8, "cpu", p.dim)
-        right(mut g, x+w, y, "${units(u.memory)} with cache   ${u.pids} tasks", p.dim)
+        right(mut g, x+w, y, if f.booted > 0 { "${units(u.memory)}   ${u.pids} processes" } else { "${units(u.memory)} with cache   ${u.pids} tasks" }, p.dim)
         let tall: u64 = if end-top >= 22 { 3 } else { 1 }
         wave(mut g, x, y+1, w, tall, cpu, std.num.max(100, peak_of(cpu)), p.cpu, s.styles[0]%3, p)
         y += tall+2
@@ -353,7 +357,7 @@ priv fn pane_app(
         }
     }
     if e.id == "other users" && y+2 < end {
-        put(mut g, x, y+1, w, "Linux hides which process owns these.", p.dim)
+        put(mut g, x, y+1, w, "The system hides which process owns these.", p.dim)
     }
 }
 

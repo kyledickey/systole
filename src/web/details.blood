@@ -124,7 +124,10 @@ priv fn side_html(u: Ui, s: Scene, f: Frame, now: Frame) -> str {
                     out.push(row("Available", units(f.available)))
                     out.push(row("File cache", "${units(f.cached)}, given back when needed"))
                     if f.shared > 0 { out.push(row("Shared", units(f.shared))) }
-                    out.push(row("Waiting to be written", units(f.dirty)))
+                    if f.compressed+f.wired > 0 {
+                        out.push(row("Compressed", units(f.compressed)))
+                        out.push(row("Wired, cannot be moved", units(f.wired)))
+                    } else { out.push(row("Waiting to be written", units(f.dirty))) }
                     out.push("</dl>")
                 }
                 if ready { out.push(list_html("Using it most", o.members, "memory", per(u, f.cores))) }
@@ -143,7 +146,7 @@ priv fn side_html(u: Ui, s: Scene, f: Frame, now: Frame) -> str {
                     out.push("<h3>${esc(g.name)}</h3>${gauge_html("Busy", g.busy10, 1000, "${dec(g.busy10)}%", "gpu")}")
                     if g.total > 0 {
                         out.push(gauge_html(
-                            "Video memory",
+                            if f.booted > 0 { "Memory in use" } else { "Video memory" },
                             g.used,
                             g.total,
                             "${units(g.used)} of ${units(g.total)}",
@@ -166,7 +169,7 @@ priv fn side_html(u: Ui, s: Scene, f: Frame, now: Frame) -> str {
                     if g.fan > 0 { out.push(row("Fan", "${g.fan}%")) }
                     out.push("</dl>")
                 }
-                if ready { out.push(list_html("Video memory by app", o.members, "memory", per(u, f.cores))) }
+                if ready && !o.members.is_empty() { out.push(list_html("Video memory by app", o.members, "memory", per(u, f.cores))) }
             },
             "vital:disk" => {
                 out.push(head_html("Disks", "", "disk"))
@@ -176,7 +179,7 @@ priv fn side_html(u: Ui, s: Scene, f: Frame, now: Frame) -> str {
                             d.name,
                             d.busy10,
                             1000,
-                            "${percent(d.busy10)} busy, ${speed(d.first)} read, ${speed(d.second)} written",
+                            "${if f.booted > 0 { "" } else { "${percent(d.busy10)} busy, " }}${speed(d.first)} read, ${speed(d.second)} written",
                             "disk",
                         ))
                     }

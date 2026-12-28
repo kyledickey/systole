@@ -69,7 +69,7 @@ priv fn diagnose(frames: Vec<Frame>, at: u64) -> Vec<Finding> {
         let t = f.tasks[b.0]
         if b.1 < 700 || t.pid == f.monitor_pid || t.pid == 0 { continue }
         let spent = t.ticks/std.num.max(1, f.hz)
-        let alive = sub(f.uptime, t.start/std.num.max(1, f.hz))
+        let alive = lifetime(f, t)
         // Only a process that has burned most of a core for hours counts as stuck. A build or a game does not.
         if f.uptime > 0 && alive >= 7200 && spent*100/alive >= 60 {
             out.push(Finding {
@@ -99,7 +99,9 @@ priv fn diagnose(frames: Vec<Frame>, at: u64) -> Vec<Finding> {
     let free = rate(f.available, f.total, 1000)
     let stall = pressure_of(f, 1)
     let swapped = sub(f.swap, f.swap_free)
-    if f.total > 0 && (free < 80 || stall >= 100) {
+    // macOS fills memory on purpose and says itself when that starts to hurt.
+    let short = if f.strain > 0 { f.strain >= 2 } else { free < 80 || stall >= 100 }
+    if f.total > 0 && short {
         let big: u64 = 0
         for i in 0..f.tasks.len() { if f.tasks[i].rss > f.tasks[big].rss { big = i } }
         let top = if f.tasks.is_empty() {
@@ -108,10 +110,10 @@ priv fn diagnose(frames: Vec<Frame>, at: u64) -> Vec<Finding> {
             " Largest: ${f.tasks[big].name} with ${units(f.tasks[big].rss)}."
         }
         out.push(Finding {
-            level: if free < 40 || stall >= 200 { 3 } else { 2 },
+            level: if f.strain >= 4 || (f.strain == 0 && (free < 40 || stall >= 200)) { 3 } else { 2 },
             area: "memory",
             title: "Memory is running out",
-            detail: "${units(f.available)} of ${units(f.total)} left, ${units(swapped)} swapped out. Work stalled on memory ${percent(stall)} of the last ten seconds.$top",
+            detail: "${units(f.available)} of ${units(f.total)} left, ${units(swapped)} swapped out. ${if f.strain > 0 { "macOS reports memory pressure." } else { "Work stalled on memory ${percent(stall)} of the last ten seconds." }}$top",
             advice: "Close the largest program before the system starts ending programs itself.",
             pid: if f.tasks.is_empty() { 0 } else { f.tasks[big].pid },
         })
