@@ -1,0 +1,252 @@
+namespace systole
+
+test "process actions are unavailable in replay and on protected targets" {
+    let s = State { replay: true }
+    let f = Frame { monitor_pid: 99, tasks: [Task { pid: 10, start: 1, name: "worker", ticks: 1, rss: 30 }] }
+    action(mut s, f, 'x')
+    assert s.pending == 0
+    s.replay = false
+    f.tasks[0].pid = 99
+    action(mut s, f, 'x')
+    assert s.pending == 0
+    f.tasks[0].pid = 1
+    action(mut s, f, 'x')
+    assert s.pending == 0
+}
+test "sampling steps accept custom starting values and respect limits" {
+    assert adjust(250, true) == 300
+    assert adjust(300, false) == 250
+    assert adjust(241, false) == 200
+    assert adjust(241, true) == 250
+    assert adjust(20, false) == 20
+    assert adjust(60000, true) == 60000
+}
+priv fn sample(n: u64) -> Vec<Frame> {
+    let frames: Vec<Frame> = []
+    for i in 0..n {
+        let busy = if i == n/2 { 900u64 } else { 100 }
+        let f = Frame {
+            time_ns: (i+1)*250000000, elapsed_ns: 250000000, total: 4000, available: 2000, cores: 2, count: 3,
+            cpu: [
+                Counter { name: "cpu", a: 0, b: 0, first: busy },
+                Counter { name: "cpu0", a: 0, b: 0, first: busy },
+                Counter { name: "cpu1", a: 0, b: 0 },
+            ],
+            disks: [
+                Counter { name: "sda", a: 1, b: 1, first: 5000 },
+                Counter { name: "dm-0", a: 1, b: 1, first: 5000 },
+            ],
+            networks: [Counter { name: "eth0", a: 9, b: 9, first: 10, second: 20 }],
+            gpus: [Gpu { name: "Test GPU", busy10: 30, used: 1, total: 2 }],
+            unit_ns: (i+1)*250000000, link_ns: (i+1)*250000000,
+            units: [
+                Unit {
+                    id: "container:ab", name: "db", kind: "container", image: "postgres:18",
+                    path: "/x", cpu10: busy, memory: 70, pids: 3, read: 5,
+                },
+                Unit { id: "system:ssh.service", name: "ssh", kind: "service", path: "/y" },
+                Unit { id: "container:cd", name: "old", kind: "container", state: "Exited (0) 2 days ago" },
+            ],
+            links: [
+                Link { pid: 30, local: "10.0.0.2:5000", remote: "1.1.1.1:443", down: 900, up: 20, rtt_us: 9000 },
+                Link { pid: 31, local: "0.0.0.0:22", remote: "", listening: true },
+            ],
+            tasks: [
+                Task {
+                    pid: 30, start: 1, name: "build", ticks: 1, rss: 90, cpu10: busy, load10: busy,
+                    threads: 2,
+                },
+                Task { pid: 31, start: 1, name: "shell", ticks: 1, rss: 500, threads: 1 },
+                Task { pid: 32, start: 1, name: "shell", ticks: 1, rss: 300, threads: 4 },
+            ]
+        }
+        retain(mut frames, move f, 480)
+    }
+    frames
+}
+priv fn screen(w: u64, h: u64, frames: Vec<Frame>, s: State, mut hits: Vec<Hit>) -> terminal.Screen {
+    let u = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, w.to_u16(), h.to_u16())
+    draw(mut u.grid, frames, s, mut hits)
+    u
+}
+priv fn line(g: terminal.Grid, y: u64) -> str {
+    let out = ""
+    for x in 0..g.cols { out.push(terminal.cell_text(g, x, y)) }
+    out
+}
+test "every view draws at every size" {
+    let frames = sample(60)
+    let s = State { pos: 59 }
+    for w in [40u64, 48, 71, 80, 100, 112, 150, 240] {
+        for h in [8u64, 12, 16, 24, 33, 60] {
+            for focus in 0..6 {
+                s.focus = focus
+                s.menu = focus == 5
+                for tab in 0..3 {
+                    s.tab = tab
+                    s.layout = tab
+                    s.frozen = tab == 1
+                    s.group = tab == 2
+                    s.view = tab
+                    s.why = focus == 4 && tab == 1
+                    s.found = [Finding {
+                        level: 3,
+                        area: "cpu",
+                        title: "The processor is full",
+                        detail: "A long explanation that has to wrap onto more than one line in a narrow window, and does.",
+                        advice: "Wait.",
+                        pid: 30,
+                    }]
+                    let hits: Vec<Hit> = []
+                    let u = screen(w, h, frames, s, mut hits)
+                    assert line(u.grid, 0).contains("systole")
+                    for t in hits { assert t.x < w && t.y < h }
+                }
+            }
+        }
+    }
+}
+test "no frames beyond one still draws" {
+    let hits: Vec<Hit> = []
+    let one: Vec<Frame> = [Frame {}]
+    let u = screen(120, 40, one, State {}, mut hits)
+    assert line(u.grid, 0).contains("systole")
+}
+test "timeline columns map to frames and back" {
+    let frames = sample(61)
+    for zoom in [1u64, 2, 4, 8] {
+        let next: u64 = 60
+        for back in 0..10 {
+            let j = column_frame(frames, 60, zoom, back)
+            if j == NONE { break }
+            assert j <= next
+            if back > 1 { assert next-j == zoom }
+            next = j
+        }
+    }
+    let s = State { pos: 60, zoom: 1 }
+    let a = arrange(s, frames[60], 120, 40)
+    scrub(mut s, a.x+a.w-1-30, frames, a)
+    assert s.frozen
+    assert s.pos == 30
+    assert metric(frames[s.pos], 0) == 900
+}
+test "spike jump finds the busy sample from either side" {
+    let frames = sample(61)
+    assert spike(frames, 0, 60, false) == 30
+    assert spike(frames, 0, 0, true) == 30
+    assert spike(frames, 0, 30, true) == 30
+}
+test "grouping sums processes and selection follows a pid" {
+    let f = sample(1)
+    let s = State { group: true, sort: 1 }
+    let rows = rows_for(f[0], s)
+    assert rows.len() == 2
+    assert rows[0].n == 2
+    assert rows[0].rss == 800
+    assert rows[0].threads == 5
+    s.group = false
+    choose(mut s, f[0], 1)
+    assert s.pick == 32
+    s.sort = 0
+    assert locate(rows_for(f[0], s), f[0], s) == 2
+}
+test "a menu is reachable by one click and lists settings, themes and keys" {
+    let frames = sample(3)
+    let hits: Vec<Hit> = []
+    let s = State { pos: 2 }
+    let u = screen(120, 40, frames, s, mut hits)
+    assert line(u.grid, 0).contains("esc menu")
+    let found = false
+    for t in hits { if t.arg == terminal.KEY_MENU.to_u64() && t.kind == 0 { found = true } }
+    assert found
+    s.menu = true
+    assert items(s).len() == 17
+    s.search = "zoom"
+    assert items(s).len() == 1
+    s.search = ""
+    s.tab = 1
+    assert items(s).len() == 12
+}
+test "settings survive a save and load, custom palettes included" {
+    let s = State {}
+    preset(
+        mut s,
+        "interval=375\ntheme=Mine\npalette=Mine: 000000 111111 222222 333333 444444 555555 666666 777777 888888 999999\nlayout=1\ncharts=20130\nshare=true\nbackground=terminal\nzoom=4\n",
+    )
+    let saved = State {}
+    preset(mut saved, preferences(s))
+    assert preferences(saved) == preferences(s)
+    assert saved.ms == 375
+    assert theme_name(saved, saved.theme) == "Mine"
+    assert theme_ink(saved, saved.theme).net == 0x999999
+    assert saved.styles[3] == 3
+    assert saved.share && saved.clear
+    assert saved.zoom == 4
+}
+priv fn light(c: u64) -> f64 {
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    for d in [65536u64, 256, 1] {
+        let v = (c/d%256).to_f64()/255.0
+        sum += v*v*(if i == 0 { 0.2126 } else if i == 1 { 0.7152 } else { 0.0722 })
+        i += 1
+    }
+    sum
+}
+priv fn contrast(a: u64, b: u64) -> f64 {
+    let x = light(a)
+    let y = light(b)
+    if x > y { (x+0.05)/(y+0.05) } else { (y+0.05)/(x+0.05) }
+}
+test "every built-in theme stays readable" {
+    for i in 0..builtin().len() {
+        let p = shades(i)
+        assert contrast(p.fg, p.raise) > 7.0
+        assert contrast(p.dim, p.bg) > 3.5
+        for k in 0..5 { assert contrast(hue(p, k), p.bg) > 3.0 }
+    }
+}
+test "services and network tables list, filter and keep their selection" {
+    let frames = sample(5)
+    let s = State { pos: 4, view: 1 }
+    assert entries(frames, s).len() == 3
+    choose_entry(mut s, frames, 2)
+    assert s.row == "container:cd"
+    s.query = "exited"
+    assert entries(frames, s).len() == 1
+    s.query = ""
+    s.sort = 3
+    assert entry_at(entries(frames, s), s) == 1
+    let hits: Vec<Hit> = []
+    let u = screen(150, 44, frames, s, mut hits)
+    let text = ""
+    for y in 0..44 { text.push(line(u.grid, y)) }
+    assert text.contains("start") && !text.contains("restart")
+    open_view(mut s, 2)
+    let apps = entries(frames, s)
+    assert apps[0].name == "build" && apps[0].a == 900
+    assert apps[1].memory == 1
+}
+test "a rewound view finds the service reading it shares" {
+    let frames = sample(9)
+    for i in 5..9 { frames[i].units = [] }
+    assert units_at(frames, 8) == 4
+    assert units_at(frames, 3) == 3
+}
+test "stopping a service needs a yes and a live view" {
+    let frames = sample(5)
+    let s = State { pos: 4, view: 1 }
+    service_order(mut s, frames, true)
+    assert s.pending != 0 && s.order == "stop" && !s.ordered
+    s.pending = 0
+    s.order = ""
+    s.frozen = true
+    service_order(mut s, frames, true)
+    assert s.pending == 0 && s.order.is_empty()
+}
+test "log lines lose what they repeat and keep the time" {
+    assert brief("2026-12-27T05:07:09-07:00 studio dockerd[1661]: hello there") == "05:07:09 hello there"
+    assert brief("2026-12-27 11:18:00.677 UTC [30] LOG: checkpoint") == "11:18:00 [30] LOG: checkpoint"
+    assert brief("plain text stays as it is") == "plain text stays as it is"
+}

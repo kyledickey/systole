@@ -1,0 +1,201 @@
+namespace systole
+
+priv extern service Native {
+    @target(os: "windows") fn win_pid() -> u32 = "GetCurrentProcessId";
+    @target(os: "windows") fn priority(h: u64, class: u32) -> i32 = "SetPriorityClass";
+    @target(os: "windows") fn terminate(h: u64, exit_code: u32) -> i32 = "TerminateProcess";
+    @target(os: "linux") fn bind_pid(pid: i32, flags: u32) -> i32 = "pidfd_open";
+    @target(os: "linux") fn send(fd: i32, sig: i32, info: u64, flags: u32) -> i32 = "pidfd_send_signal";
+    @target(os: "linux") fn release(fd: i32) -> i32 = "close";
+    @target(os: "macos") fn host() -> u32 = "mach_host_self";
+    @target(os: "macos") fn stats(
+        h: u32, flavor: i32, @ptr mut data: [u32], mut count: u32,
+    ) -> i32 = "host_statistics";
+    @target(os: "macos") fn vm(
+        h: u32, flavor: i32, @ptr mut data: [u32], mut count: u32,
+    ) -> i32 = "host_statistics64";
+    @target(os: "macos") fn sysctl(
+        key: std.ffi.CStr, mut value: u64, mut size: u64, ptr: u64, n: u64,
+    ) -> i32 = "sysctlbyname";
+    @target(os: "macos") fn page() -> i32 = "getpagesize";
+    @target(os: "macos") fn pids(
+        kind: u32, info: u32, @ptr mut data: [i32], size: i32,
+    ) -> i32 = "proc_listpids";
+    @target(os: "macos") fn info(
+        pid: i32, kind: i32, arg: u64, @ptr mut data: [u8], size: i32,
+    ) -> i32 = "proc_pidinfo";
+    @target(os: "windows") fn times(mut idle: u64, mut kernel: u64, mut user: u64) -> i32 = "GetSystemTimes";
+    @target(os: "windows") fn memory(@ptr mut data: [u64]) -> i32 = "GlobalMemoryStatusEx";
+    @target(os: "windows") fn processors(group: u16) -> u32 = "GetActiveProcessorCount";
+    @target(os: "windows") fn snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot";
+    @target(os: "windows") fn first(handle: u64, @ptr mut data: [u8]) -> i32 = "Process32FirstW";
+    @target(os: "windows") fn next(handle: u64, @ptr mut data: [u8]) -> i32 = "Process32NextW";
+    @target(os: "windows") fn open(rights: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    @target(os: "windows") fn proc_times(
+        handle: u64, mut start: u64, mut end: u64, mut kernel: u64, mut user: u64,
+    ) -> i32 = "GetProcessTimes";
+    @target(os: "windows") fn close(handle: u64) -> i32 = "CloseHandle";
+    @target(os: "windows") fn rss(
+        handle: u64, @ptr mut data: [u64], size: u32,
+    ) -> i32 = "K32GetProcessMemoryInfo";
+    @target(os: "linux") fn load(name: std.ffi.CStr, mode: i32) -> u64 = "dlopen";
+    @target(os: "linux") fn symbol(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    @target(os: "linux") fn socket(family: i32, kind: i32, proto: i32) -> i32 = "socket";
+    @target(os: "linux") fn ask(fd: i32, @ptr data: [u8], size: u64, flags: i32) -> i64 = "send";
+    @target(os: "linux") fn answer(fd: i32, @ptr mut data: [u8], size: u64, flags: i32) -> i64 = "recv";
+    @target(os: "linux") fn space(@ptr path: [u8], @ptr mut data: [u64]) -> i32 = "statvfs";
+    @indirect fn text(fp: u64, dev: u64, @ptr mut data: [u8], size: u32) -> i32;
+    @indirect fn init(fp: u64) -> i32;
+    @indirect fn device(fp: u64, index: u32, mut dev: u64) -> i32;
+    @indirect fn query(fp: u64, dev: u64, @ptr mut data: [u32]) -> i32;
+    @indirect fn field(fp: u64, dev: u64, kind: u32, mut data: u32) -> i32;
+    @indirect fn clients(fp: u64, dev: u64, mut count: u32, @ptr mut data: [u64]) -> i32;
+    @target(os: "linux", os: "macos") fn signal(pid: i32, sig: i32) -> i32 = "kill";
+    @target(os: "linux", os: "macos") fn nice(which: i32, pid: i32, value: i32) -> i32 = "setpriority";
+    @target(os: "linux", os: "macos") fn mode(@ptr path: [u8], bits: u32) -> i32 = "chmod";
+    @target(os: "linux", os: "macos") fn tty(fd: i32) -> i32 = "isatty";
+    @target(os: "linux", os: "macos") fn self_pid() -> i32 = "getpid";
+    @target(os: "linux") fn conf(k: i32) -> i64 = "sysconf";
+}
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+priv fn words(s: str) -> Vec<str> { s.trim().split(" ").filter { x => !x.is_empty() } }
+
+priv fn parse_task(pid: u64, line: str, page: u64) -> Option<Task> {
+    let l = line.find("(") ?? return .None
+    let r = std.text.rfind(line, ")") ?? return .None
+    if r <= l || r + 2 >= line.len() { return .None }
+    let start = r + 2
+    let n: u64 = 0
+    let v: u64 = 0
+    let ticks: u64 = 0
+    let birth: u64 = 0
+    let parent: u64 = 0
+    let threads: u64 = 0
+    let nice: i64 = 0
+    let minus = false
+    for i in start..line.len() {
+        let c = line.byte(i)
+        if c == 32 || c == 10 {
+            if n == 1 { parent = v }
+            if n == 11 || n == 12 { ticks += v }
+            if n == 16 { nice = if minus { 0-v.to_i64() } else { v.to_i64() } }
+            if n == 17 { threads = v }
+            if n == 19 { birth = v }
+            if n == 21 {
+                return .Some(Task {
+                    pid,
+                    parent,
+                    start: birth,
+                    ticks,
+                    threads,
+                    nice,
+                    rss: v * page,
+                    name: line[l+1..r].clone(),
+                    state: line[start..start+1].clone(),
+                })
+            }
+            n += 1
+            v = 0
+            minus = false
+        } else if c == 45 { minus = true
+        } else if c >= 48 && c <= 57 && (n == 1 || n == 11 || n == 12 || (n >= 16 && n <= 21 && n != 18)) {
+            v = v * 10 + (c - 48).to_u64()
+        }
+    }
+    .None
+}
+
+priv fn stalled(line: str) -> u64 {
+    for w in words(line) {
+        if !w.starts_with("avg10=") { continue }
+        let v = w[6..w.len()].clone().split(".")
+        return num(v[0])*10+(if v.len() > 1 && v[1].len() > 0 { (v[1].byte(0)-'0').to_u64() } else { 0 })
+    }
+    0
+}
+priv fn pressure() -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    for k in ["cpu", "memory", "io"] {
+        let lines = read("/proc/pressure/$k").lines()
+        if lines.is_empty() { return [] }
+        out.push(stalled(lines[0]))
+        if k != "cpu" { out.push(if lines.len() > 1 { stalled(lines[1]) } else { 0 }) }
+    }
+    out
+}
+
+priv fn collect() -> Frame needs { std.sys.Fs, Native } {
+    if std.os.target_os() == 1u8 { return darwin() }
+    if std.os.target_os() == 2u8 { return windows() }
+    if std.os.target_os() != 0u8 { return Frame {} }
+    if std.os.target_os() == 0u8 {
+    let f = Frame { time_ns: std.perf.now_ns(), hz: Native.conf(2).to_u64() }
+    for line in read("/proc/stat").lines() {
+        let w = words(line)
+        if w.len() == 2 && w[0] == "procs_running" { f.running = num(w[1]); break }
+        if !line.starts_with("cpu") { continue }
+        if w.len() >= 9 {
+            f.cpu.push(Counter {
+                name: w[0].clone(),
+                a: num(w[1])+num(w[2])+num(w[3])+num(w[6])+num(w[7])+num(w[8]),
+                b: num(w[4])+num(w[5]),
+            })
+            if f.cpu.len() == 1 {
+                let all = f.cpu[0].a+f.cpu[0].b
+                let parts = [num(w[1])+num(w[2]), num(w[3])+num(w[6])+num(w[7])+num(w[8]), num(w[5])]
+                let names = ["user", "system", "io wait"]
+                for i in 0..3 { f.modes.push(Counter { name: names[i].clone(), a: parts[i], b: all-parts[i] }) }
+            }
+        }
+    }
+    for line in read("/proc/meminfo").lines() {
+        let w = words(line)
+        if w.len() < 2 { continue }
+        let bytes = num(w[1]) * 1024
+        match w[0] {
+            "MemTotal:" => f.total = bytes,
+            "MemAvailable:" => f.available = bytes,
+            "Cached:" => f.cached += bytes,
+            "Buffers:" => f.cached += bytes,
+            "SReclaimable:" => f.cached += bytes,
+            "Dirty:" => f.dirty = bytes,
+            "Shmem:" => f.shared = bytes,
+            "SwapTotal:" => f.swap = bytes,
+            "SwapFree:" => f.swap_free = bytes,
+            _ => (),
+        }
+    }
+    for line in read("/proc/net/dev").lines() {
+        let w = words(line.replace(":", " "))
+        if w.len() >= 17 && w[0] != "lo" {
+            f.networks.push(Counter { name: w[0].clone(), a: num(w[1]), b: num(w[9]) })
+        }
+    }
+    for line in read("/proc/diskstats").lines() {
+        let w = words(line)
+        if w.len() >= 10 && !w[2].starts_with("loop") && (std.sys.Fs.exists("/sys/block/${w[2]}") ?? false) {
+            f.disks.push(Counter {
+                name: w[2].clone(),
+                a: num(w[5])*512,
+                b: num(w[9])*512,
+                busy_ms: if w.len() > 12 { num(w[12]) } else { 0 },
+            })
+        }
+    }
+    f.pressure = pressure()
+    let page = Native.conf(30).to_u64()
+    for e in std.sys.Fs.list("/proc") ?? [] {
+        let pid = num(e.name)
+        if pid == 0 { continue }
+        if parse_task(pid, read("/proc/$pid/stat"), page) is .Some(t) { f.tasks.push(move t) }
+    }
+    f.cores = sub(f.cpu.len(), 1)
+    f.count = f.tasks.len()
+    let l = words(read("/proc/loadavg"))
+    if l.len() >= 3 { f.load = "${l[0]}  ${l[1]}  ${l[2]}" }
+    let up = read("/proc/uptime").split(".")
+    f.uptime = num(up[0])
+    f.cost_us = (std.perf.now_ns() - f.time_ns) / 1000
+    f
+    } else { Frame {} }
+}

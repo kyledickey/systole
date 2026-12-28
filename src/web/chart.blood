@@ -1,0 +1,267 @@
+namespace systole
+
+/// Drawing orders for the page's canvas: a code, then its numbers.
+priv const PEN_BEGIN: f32 = 1.0
+priv const PEN_MOVE: f32 = 2.0
+priv const PEN_LINE: f32 = 3.0
+priv const PEN_CLOSE: f32 = 4.0
+priv const PEN_STROKE: f32 = 5.0
+priv const PEN_FILL: f32 = 6.0
+priv const PEN_CIRCLE: f32 = 7.0
+priv const PEN_TEXT: f32 = 8.0
+
+priv struct Brush { priv v: Vec<f32> = [] }
+priv fn begin_path(mut b: Brush) { b.v.push(PEN_BEGIN) }
+priv fn move_to(mut b: Brush, x: f32, y: f32) { for n in [PEN_MOVE, x, y] { b.v.push(n) } }
+priv fn line_to(mut b: Brush, x: f32, y: f32) { for n in [PEN_LINE, x, y] { b.v.push(n) } }
+priv fn close_path(mut b: Brush) { b.v.push(PEN_CLOSE) }
+priv fn ink_line(mut b: Brush, c: u64, alpha: f32, width: f32) {
+    for n in [PEN_STROKE, c.to_f32(), alpha, width] { b.v.push(n) }
+}
+priv fn ink_fill(mut b: Brush, c: u64, alpha: f32) { for n in [PEN_FILL, c.to_f32(), alpha] { b.v.push(n) } }
+priv fn circle(mut b: Brush, x: f32, y: f32, r: f32) { for n in [PEN_CIRCLE, x, y, r] { b.v.push(n) } }
+
+/// How the timeline is being looked at. Times are milliseconds of wall clock.
+priv struct Look {
+    priv from: f64
+    priv to: f64
+    priv w: f32
+    priv h: f32
+    priv theme: u64
+    /// Minutes to add to UTC for the reader's clock.
+    priv zone: i64
+    /// Pointer position across the chart from 0 to 1, or below zero.
+    priv cursor: f64
+    priv drag_a: f64
+    priv drag_b: f64
+    priv at: u64
+    priv sel_a: u64
+    priv sel_b: u64
+    priv gpu: bool
+}
+priv const ROW: u64 = 11
+priv const FOOT: f32 = 24.0
+
+priv fn write(
+    mut b: Brush, mut words: Vec<str>, x: f32, y: f32, size: f32, color: u64, align: f32, heavy: bool,
+    text: str,
+) {
+    b.v.push(PEN_TEXT)
+    for v in [x, y, size, color.to_f32(), align, if heavy { 1.0 } else { 0.0 }, words.len().to_f32()] {
+        b.v.push(v)
+    }
+    words.push(text.clone())
+}
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn clock_text(ms: f64, zone: i64, seconds: bool) -> str {
+    let t = (ms/1000.0).to_i64()+zone*60
+    let s = ((t%86400)+86400)%86400
+    let out = "${two(s/3600)}:${two(s%3600/60)}"
+    if seconds { out.push(":${two(s%60)}") }
+    out
+}
+priv fn top_of(v: f64) -> f64 {
+    let top: f64 = 1024.0
+    // Steps of 1, 2, 5 look round in any unit.
+    loop {
+        for m in [1.0f64, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0] { if v <= top*m { return top*m } }
+        if top > 1.0e15 { return top }
+        top *= 1024.0
+    }
+}
+/// The recorded row closest to a moment, or NONE.
+priv fn row_near(rows: [f32], base: f64, t: f64) -> u64 {
+    let n = rows.len/ROW
+    let best = NONE
+    let miss: f64 = 1.0e18
+    for i in 0..n {
+        let d = std.f64.abs(base+rows[i*ROW].to_f64()*1000.0-t)
+        if d < miss { miss = d; best = i }
+    }
+    best
+}
+
+priv fn across(l: Look, t: f64) -> f32 { ((t-l.from)/std.f64.max(1.0, l.to-l.from)*l.w.to_f64()).to_f32() }
+priv fn level_y(y0: f32, y1: f32, top: f64, v: f32) -> f32 {
+    y1-(y1-y0)*std.f32.clamp((v.to_f64()/top).to_f32(), 0.0, 1.0)
+}
+/// Every vital above the others on one shared clock. Returns drawing orders and the texts they point to.
+priv fn chart_draw(rows: [f32], base: f64, l: Look) -> (Vec<f32>, Vec<str>) {
+    let p = shades(l.theme)
+    let b = Brush {}
+    let text: Vec<str> = []
+    let span = std.f64.max(1.0, l.to-l.from)
+    let lanes: Vec<u64> = if l.gpu { [0, 1, 2, 3, 4] } else { [0, 1, 3, 4] }
+    let each = (l.h-FOOT)/lanes.len().to_f32()
+    let n = rows.len/ROW
+    let dim = mix(p.dim, p.fg, 18)
+
+    // Clock marks first, so the readings sit on top.
+    let step: f64 = 86400000.0
+    let spots = std.f64.max(2.0, l.w.to_f64()/110.0)
+    for s in [1.0f64, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0, 7200.0, 10800.0, 21600.0, 43200.0] {
+        if s*1000.0 >= span/spots { step = s*1000.0; break }
+    }
+    let shift = l.zone.to_f64()*60000.0
+    let tick = std.f64.floor((l.from+shift)/step+1.0)*step-shift
+    while tick < l.to {
+        let x = across(l, tick)
+        begin_path(mut b)
+        move_to(mut b, x, 0.0)
+        line_to(mut b, x, l.h-FOOT)
+        ink_line(mut b, p.line, 0.45, 1.0)
+        if x > 24.0 && x < l.w-24.0 && (l.cursor < 0.0 || std.f32.abs(x-(l.cursor*l.w.to_f64()).to_f32()) > 66.0) {
+            write(mut b, mut text, x, l.h-7.0, 11.0, dim, 1.0, false, clock_text(tick, l.zone, step < 60000.0))
+        }
+        tick += step
+    }
+
+    // The chosen stretch, or the one being dragged.
+    let (sa, sb) = if l.drag_a >= 0.0 {
+        (l.from+span*std.f64.min(l.drag_a, l.drag_b), l.from+span*std.f64.max(l.drag_a, l.drag_b))
+    } else {
+        (l.sel_a.to_f64(), l.sel_b.to_f64())
+    }
+    if sb > sa && sb > l.from && sa < l.to {
+        let x = std.f32.max(-2.0, across(l, sa))
+        let e = std.f32.min(l.w+2.0, across(l, sb))
+        begin_path(mut b)
+        move_to(mut b, x, 0.0)
+        line_to(mut b, e, 0.0)
+        line_to(mut b, e, l.h-FOOT)
+        line_to(mut b, x, l.h-FOOT)
+        close_path(mut b)
+        ink_fill(mut b, p.fg, 0.09)
+        for q in [x, e] {
+            begin_path(mut b)
+            move_to(mut b, q, 0.0)
+            line_to(mut b, q, l.h-FOOT)
+            ink_line(mut b, p.fg, 0.6, 1.0)
+        }
+    }
+
+    let pointed = if l.cursor >= 0.0 && n > 0 { row_near(rows, base, l.from+span*l.cursor) } else { NONE }
+    let marked = if l.at != 0 && n > 0 { row_near(rows, base, l.at.to_f64()) } else { NONE }
+    // A hole much wider than the usual step means the machine slept.
+    let usual = if n > 1 { (rows[(n-1)*ROW]-rows[0])/(n-1).to_f32() } else { 1.0 }
+    let hole = std.f32.max(2.5, usual*4.0)
+    for i in 0..lanes.len() {
+        let k = lanes[i]
+        let color = hue(p, k)
+        let y0 = each*i.to_f32()+18.0
+        let y1 = each*(i+1).to_f32()-1.0
+        let most: f64 = 0.0
+        for j in 0..n {
+            let t = base+rows[j*ROW].to_f64()*1000.0
+            if t >= l.from && t <= l.to { most = std.f64.max(most, rows[j*ROW+1+LANES+k].to_f64()) }
+        }
+        let top = if k < 3 { 1000.0f64 } else { top_of(most) }
+        begin_path(mut b)
+        move_to(mut b, 0.0, y1+0.5)
+        line_to(mut b, l.w, y1+0.5)
+        ink_line(mut b, p.line, 1.0, 1.0)
+        // Peaks as a pale shape behind the average, so a short burst stays visible from far away.
+        for pass in 0u64..3 {
+            let col = if pass == 0 { 1+LANES+k } else { 1+k }
+            let open = false
+            let last: f32 = 0.0
+            begin_path(mut b)
+            for j in 0..n {
+                let x = across(l, base+rows[j*ROW].to_f64()*1000.0)
+                let y = level_y(y0, y1, top, rows[j*ROW+col])
+                let split = open && rows[j*ROW]-rows[(j-1)*ROW] > hole
+                if split && pass < 2 { line_to(mut b, last, y1); close_path(mut b) }
+                if !open || split {
+                    if pass < 2 { move_to(mut b, x, y1); line_to(mut b, x, y) } else { move_to(mut b, x, y) }
+                } else {
+                    line_to(mut b, x, y)
+                }
+                open = true
+                last = x
+            }
+            if !open { continue }
+            if pass < 2 { line_to(mut b, last, y1); close_path(mut b) }
+            if pass == 0 { ink_fill(mut b, color, 0.16) }
+            if pass == 1 { ink_fill(mut b, color, 0.14) }
+            if pass == 2 { ink_line(mut b, color, 1.0, 1.25) }
+        }
+        // The column beside the chart has the current reading, so only the pointer needs one here.
+        let show = if pointed != NONE { pointed } else { marked }
+        let spot = if show == NONE { -1.0f32 } else { across(l, base+rows[show*ROW].to_f64()*1000.0) }
+        if pointed != NONE {
+            let v = rows[show*ROW+1+k].to_u64()
+            let peak = rows[show*ROW+1+LANES+k].to_u64()
+            let t = if k < 3 { "${dec(v)}%" } else { speed(v) }
+            if peak > v+v/10+(if k < 3 { 10 } else { 2048 }) {
+                t.push(", up to ${if k < 3 { "${dec(peak)}%" } else { speed(peak) }}")
+            }
+            let left = spot > l.w*0.6
+            write(
+                mut b,
+                mut text,
+                if left { spot-8.0 } else { spot+8.0 },
+                y0-5.0,
+                12.0,
+                p.fg,
+                if left { 2.0 } else { 0.0 },
+                true,
+                t,
+            )
+        }
+        if pointed == NONE || spot < l.w-70.0 {
+            write(
+                mut b,
+                mut text,
+                l.w-8.0,
+                y0-5.0,
+                11.0,
+                dim,
+                2.0,
+                false,
+                if k < 3 { "100%" } else { speed(top.to_u64()) },
+            )
+        }
+        if show != NONE {
+            begin_path(mut b)
+            circle(mut b, spot, level_y(y0, y1, top, rows[show*ROW+1+k]), 3.0)
+            ink_fill(mut b, p.bg, 1.0)
+            ink_line(mut b, color, 1.0, 1.5)
+        }
+    }
+    if l.at != 0 {
+        let x = across(l, l.at.to_f64())
+        if x >= 0.0 && x <= l.w {
+            begin_path(mut b)
+            move_to(mut b, x, 0.0)
+            line_to(mut b, x, l.h-FOOT)
+            ink_line(mut b, p.cpu, 1.0, 1.6)
+        }
+    }
+    if l.cursor >= 0.0 {
+        let x = (l.cursor*l.w.to_f64()).to_f32()
+        begin_path(mut b)
+        move_to(mut b, x, 0.0)
+        line_to(mut b, x, l.h-FOOT)
+        ink_line(mut b, p.fg, 0.55, 1.0)
+        let c = std.f32.clamp(x, 34.0, std.f32.max(34.0, l.w-34.0))
+        begin_path(mut b)
+        move_to(mut b, c-34.0, l.h-20.0)
+        line_to(mut b, c+34.0, l.h-20.0)
+        line_to(mut b, c+34.0, l.h-2.0)
+        line_to(mut b, c-34.0, l.h-2.0)
+        close_path(mut b)
+        ink_fill(mut b, p.fg, 1.0)
+        write(
+            mut b,
+            mut text,
+            c,
+            l.h-7.0,
+            11.0,
+            p.bg,
+            1.0,
+            true,
+            clock_text(l.from+span*l.cursor, l.zone, true),
+        )
+    }
+    (b.v, text)
+}

@@ -1,0 +1,257 @@
+namespace systole
+
+// The right column once something is open: a part of the machine, a process, an app or a service.
+
+priv fn asking(what: str, name: str) -> (str, str) {
+    match what {
+        "force" => ("Kill $name now? It gets no chance to save anything.", "Kill it"),
+        "end" => ("Ask $name to exit?", "End it"),
+        "stop" => ("Stop $name? Anything using it will lose it.", "Stop it"),
+        _ => ("Restart $name? It is unavailable for a moment.", "Restart it"),
+    }
+}
+priv fn buttons_html(u: Ui, o: Open) -> str {
+    if o.buttons.is_empty() {
+        return if !u.control && !u.open.starts_with("vital:") && !u.open.starts_with("app:") && u.at == 0 {
+            "<p class='note'>This device can only look.</p>"
+        } else {
+            ""
+        }
+    }
+    if !u.ask.is_empty() {
+        let what = u.ask[0..u.ask.find(":") ?? u.ask.len()].clone()
+        let (question, yes) = asking(what, o.title)
+        let ask = "<div class='ask' role='alertdialog'><p>${esc(question)}</p>"
+        ask.push("<button class='danger' data-do='sure'>$yes</button><button data-do='no'>Cancel</button></div>")
+        return ask
+    }
+    let out = "<div class='acts'>"
+    for b in o.buttons {
+        let (label, kind) = match b {
+            "pause" => ("Pause", "do"),
+            "resume" => ("Resume", "do"),
+            "renice" => ("Lower priority", "do"),
+            "start" => ("Start", "do"),
+            "end" => ("End", "ask"),
+            "force" => ("Kill", "ask"),
+            "stop" => ("Stop", "ask"),
+            _ => ("Restart", "ask"),
+        }
+        let class = if b == "force" || b == "end" || b == "stop" { " class='danger'" } else { "" }
+        out.push("<button$class data-do='$kind:$b:${esc(o.id)}'>$label</button>")
+    }
+    out.push("</div>")
+    out
+}
+priv fn head_html(title: str, note: str, color: str) -> str {
+    let more = if note.is_empty() { "" } else { "<p>${esc(note)}</p>" }
+    let close = "<button class='x' data-do='close' aria-label='Close'>×</button>"
+    "<header style='--c:var(--$color)'><h2>${esc(title)}</h2>$close$more</header>"
+}
+priv fn findings_html(s: Scene) -> str {
+    let out = ""
+    for i in 0..s.findings.len() {
+        let f = s.findings[i]
+        let word = match f.level { 3 => "Act now", 2 => "Likely cause", _ => "Worth knowing" }
+        out.push("<article class='find l${f.level}'><small>$word</small><h3>${esc(f.title)}</h3><p>${esc(f.detail)}</p>")
+        if !f.advice.is_empty() { out.push("<p class='tip'>${esc(f.advice)}</p>") }
+        if f.pid != 0 && i < s.births.len() {
+            out.push("<button data-do='show:pid:${f.pid}:${s.births[i]}'>Show it</button>")
+        }
+        out.push("</article>")
+    }
+    out
+}
+priv fn side_html(u: Ui, s: Scene, f: Frame, now: Frame) -> str {
+    let o = s.open
+    if u.open.is_empty() {
+        let verdict = if s.findings.is_empty() {
+            "Nothing is slowing this machine down"
+        } else if s.findings[0].level == 1 {
+            "Running fine, with a note"
+        } else {
+            "Something is slowing this machine down"
+        }
+        let out = "<header><h2>$verdict</h2></header>"
+        if !s.exact {
+            out.push("<p class='note'>Only the vitals and the apps were kept for this moment. Single processes are only kept for the last few minutes.</p>")
+        }
+        out.push(findings_html(s))
+        out.push(overview_html(u, s, f, now))
+        return out
+    }
+    if u.open.starts_with("vital:") {
+        let out = ""
+        let ready = o.id == u.open
+        match u.open {
+            "vital:cpu" => {
+                out.push(head_html("Processor", u.chip, "cpu"))
+                out.push(gauge_html("Busy", metric(f, 0), 1000, "${dec(metric(f, 0))}%", "cpu"))
+                if f.cpu.len() > 1 {
+                    out.push("<h3>Each core</h3><div class='cores'>")
+                    for i in 1..f.cpu.len() {
+                        out.push("<span style='--v:${scale(f.cpu[i].first, 1000)}' title='Core ${i-1}: ${percent(f.cpu[i].first)}'></span>")
+                    }
+                    out.push("</div>")
+                }
+                out.push("<dl>")
+                let fast: u64 = 0
+                for c in f.clocks { fast = std.num.max(fast, c) }
+                if fast > 0 { out.push(row("Fastest core", "${fast/1000}.${fast%1000/100} GHz")) }
+                if f.cpu_temp10 > 0 { out.push(row("Temperature", "${f.cpu_temp10/10}°C")) }
+                if !f.load.is_empty() {
+                    let l = words(f.load)
+                    if l.len() >= 3 { out.push(row("Load, 1/5/15 min", "${l[0]}  ${l[1]}  ${l[2]}")) }
+                }
+                if f.pressure.len() == 5 { out.push(row("Work kept waiting", percent(f.pressure[0]))) }
+                out.push("</dl>")
+                if ready { out.push(list_html("Using it most", o.members, "cpu", per(u, f.cores))) }
+            },
+            "vital:mem" => {
+                out.push(head_html("Memory", "${units(sub(f.total, f.available))} of ${units(f.total)} in use", "mem"))
+                out.push(gauge_html("In use", metric(f, 1), 1000, "${dec(metric(f, 1))}%", "mem"))
+                if f.swap > 0 {
+                    out.push(gauge_html(
+                        "Swap",
+                        sub(f.swap, f.swap_free),
+                        f.swap,
+                        "${units(sub(f.swap, f.swap_free))} of ${units(f.swap)}",
+                        "mem",
+                    ))
+                }
+                if s.exact {
+                    out.push("<dl>")
+                    out.push(row("Available", units(f.available)))
+                    out.push(row("File cache", "${units(f.cached)}, given back when needed"))
+                    if f.shared > 0 { out.push(row("Shared", units(f.shared))) }
+                    out.push(row("Waiting to be written", units(f.dirty)))
+                    out.push("</dl>")
+                }
+                if ready { out.push(list_html("Using it most", o.members, "memory", per(u, f.cores))) }
+            },
+            "vital:gpu" => {
+                out.push(head_html("Graphics", if f.gpus.is_empty() {
+                    if s.exact {
+                        "No supported GPU was found"
+                    } else {
+                        "${dec(metric(f, 2))}% busy at this moment"
+                    }
+                } else {
+                    ""
+                }, "gpu"))
+                for g in f.gpus {
+                    out.push("<h3>${esc(g.name)}</h3>${gauge_html("Busy", g.busy10, 1000, "${dec(g.busy10)}%", "gpu")}")
+                    if g.total > 0 {
+                        out.push(gauge_html(
+                            "Video memory",
+                            g.used,
+                            g.total,
+                            "${units(g.used)} of ${units(g.total)}",
+                            "gpu",
+                        ))
+                    }
+                    out.push("<dl>")
+                    if g.temp10 > 0 { out.push(row("Temperature", "${g.temp10/10}°C")) }
+                    if g.watts10 > 0 {
+                        out.push(row(
+                            "Power",
+                            if g.limit10 > 0 {
+                                "${g.watts10/10} of ${g.limit10/10} W"
+                            } else {
+                                "${g.watts10/10} W"
+                            },
+                        ))
+                    }
+                    if g.mhz > 0 { out.push(row("Clock", "${g.mhz} MHz")) }
+                    if g.fan > 0 { out.push(row("Fan", "${g.fan}%")) }
+                    out.push("</dl>")
+                }
+                if ready { out.push(list_html("Video memory by app", o.members, "memory", per(u, f.cores))) }
+            },
+            "vital:disk" => {
+                out.push(head_html("Disks", "", "disk"))
+                for d in f.disks {
+                    if !layered(d.name) {
+                        out.push(gauge_html(
+                            d.name,
+                            d.busy10,
+                            1000,
+                            "${percent(d.busy10)} busy, ${speed(d.first)} read, ${speed(d.second)} written",
+                            "disk",
+                        ))
+                    }
+                }
+                if !f.mounts.is_empty() { out.push("<h3>Space</h3>") }
+                for m in f.mounts {
+                    out.push(gauge_html(
+                        m.path,
+                        m.used,
+                        m.total,
+                        "${units(sub(m.total, m.used))} free of ${units(m.total)}",
+                        "disk",
+                    ))
+                }
+                if ready {
+                    out.push(list_html(
+                        if u.at == 0 || s.exact { "Services using them now" } else { "Apps running then" },
+                        o.members,
+                        if s.exact { "disk" } else { "cpu" },
+                        per(u, f.cores),
+                    ))
+                }
+            },
+            _ => {
+                out.push(head_html("Network", "", "net"))
+                for n in f.networks {
+                    if n.name == "lo" || (n.first+n.second == 0 && layered(n.name)) { continue }
+                    out.push("<dl>${row("${esc(n.name)}", "↓ ${speed(n.first)}   ↑ ${speed(n.second)}")}</dl>")
+                }
+                if ready { out.push(list_html("Apps moving data", o.members, "traffic", per(u, f.cores))) }
+                out.push("<div class='acts'><button data-do='view:2'>All connections</button></div>")
+            },
+        }
+        return out
+    }
+    let kind = if u.open.starts_with("unit:") { "disk" } else { "cpu" }
+    if o.id != u.open { return "${head_html("Loading", "", kind)}" }
+    if o.gone {
+        return "${head_html(if u.at == 0 { "It is no longer running" } else { "Not running at this moment" }, "", kind)}"
+    }
+    let out = head_html(o.title, o.note, kind)
+    out.push(buttons_html(u, o))
+    out.push(trace_html(o.trace, o.secs, kind))
+    if !o.facts.is_empty() {
+        out.push("<dl>")
+        for x in o.facts { out.push(row(x.label, x.value)) }
+        out.push("</dl>")
+    }
+    out.push(list_html(
+        if u.open.starts_with("pid:") { "Started by it" } else { "Its processes" },
+        o.members,
+        "cpu",
+        per(u, f.cores),
+    ))
+    if !o.links.is_empty() {
+        out.push("<h3>Connections</h3><ul class='links'>")
+        for l in o.links {
+            let name = if l.listening { "Listening on ${esc(l.local)}" } else { esc(l.remote) }
+            let value = if l.listening {
+                ""
+            } else if l.down+l.up > 0 {
+                "↓ ${units(l.down)} ↑ ${units(l.up)}"
+            } else if l.rtt_us > 0 {
+                "${dec(l.rtt_us/100)} ms"
+            } else {
+                ""
+            }
+            out.push("<li><span>$name</span><b>$value</b></li>")
+        }
+        out.push("</ul>")
+    }
+    if !o.logs.is_empty() {
+        out.push("<h3>Log</h3><pre>")
+        for l in o.logs { out.push("${esc(brief(l))}\n") }
+        out.push("</pre>")
+    }
+    out
+}

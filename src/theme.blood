@@ -1,0 +1,147 @@
+namespace systole
+
+/// Colours are 0xRRGGBB. Each vital owns one hue everywhere it appears.
+priv struct Ink {
+    priv bg: u64
+    priv raise: u64
+    priv line: u64
+    priv dim: u64
+    priv fg: u64
+    priv cpu: u64
+    priv mem: u64
+    priv gpu: u64
+    priv disk: u64
+    priv net: u64
+}
+priv struct Palette {
+    priv name: str
+    priv hex: str
+}
+priv fn builtin() -> Vec<str> {
+    [
+        "Systole", "Plasma", "Venous", "Bedside", "Marrow", "Ink", "Tokyo Night", "Catppuccin",
+        "Gruvbox", "Rosé Pine", "Serum", "Smear",
+    ]
+}
+priv fn shades(i: u64) -> Ink {
+    match i {
+        // Straw and amber, the colour of separated plasma.
+        1 => Ink {
+            bg: 0x15120c, raise: 0x201b12, line: 0x3a3120, dim: 0x938669, fg: 0xf6ecd5, cpu: 0xffc94d,
+            mem: 0xf58f4f, gpu: 0xe8697a, disk: 0xa9c46c, net: 0x86c5b8,
+        },
+        // Deoxygenated: deep blue through violet.
+        2 => Ink {
+            bg: 0x0c0f1c, raise: 0x151b2e, line: 0x28304e, dim: 0x7480a4, fg: 0xdde5fb, cpu: 0x8494ff,
+            mem: 0xc885ff, gpu: 0xff78ab, disk: 0x4fcaf2, net: 0x5fe3bb,
+        },
+        // The phosphor colours of a hospital monitor on true black.
+        3 => Ink {
+            bg: 0x000000, raise: 0x0e1412, line: 0x222e29, dim: 0x71857c, fg: 0xeaf7f1, cpu: 0x3ef582,
+            mem: 0xffe24f, gpu: 0xd694ff, disk: 0x40dfff, net: 0xff625a,
+        },
+        // Bone, clay and moss.
+        4 => Ink {
+            bg: 0x1b1716, raise: 0x26201e, line: 0x40362f, dim: 0x998a80, fg: 0xecdfd2, cpu: 0xe4745e,
+            mem: 0xdbaa6b, gpu: 0xbd90ad, disk: 0x95b490, net: 0x86a6bf,
+        },
+        5 => Ink {
+            bg: 0x0f0f10, raise: 0x1b1b1d, line: 0x323235, dim: 0x7f7f85, fg: 0xeeeeef, cpu: 0xff5252,
+            mem: 0xd8d8dc, gpu: 0xbcbcc2, disk: 0xa2a2a9, net: 0xc9c9ce,
+        },
+        6 => Ink {
+            bg: 0x1a1b26, raise: 0x24283b, line: 0x3a4060, dim: 0x7681ae, fg: 0xc0caf5, cpu: 0xf7768e,
+            mem: 0xe0af68, gpu: 0xbb9af7, disk: 0x73daca, net: 0x7aa2f7,
+        },
+        7 => Ink {
+            bg: 0x1e1e2e, raise: 0x2a2a3e, line: 0x45475a, dim: 0x8a8fa8, fg: 0xcdd6f4, cpu: 0xf38ba8,
+            mem: 0xfab387, gpu: 0xcba6f7, disk: 0x94e2d5, net: 0x89b4fa,
+        },
+        8 => Ink {
+            bg: 0x1d2021, raise: 0x2a2826, line: 0x453f3a, dim: 0x9a8b7c, fg: 0xebdbb2, cpu: 0xfb4934,
+            mem: 0xfabd2f, gpu: 0xd3869b, disk: 0x8ec07c, net: 0x83a598,
+        },
+        9 => Ink {
+            bg: 0x191724, raise: 0x232035, line: 0x3b3753, dim: 0x837e9e, fg: 0xe0def4, cpu: 0xeb6f92,
+            mem: 0xf6c177, gpu: 0xc4a7e7, disk: 0x9ccfd8, net: 0xebbcba,
+        },
+        // Light: cream paper, clinical inks.
+        10 => Ink {
+            bg: 0xfaf6ef, raise: 0xf0e9de, line: 0xd9cfbf, dim: 0x82776d, fg: 0x2b2427, cpu: 0xc9203d,
+            mem: 0xb9640c, gpu: 0x7646c0, disk: 0x0b8172, net: 0x2463c4,
+        },
+        // Light: a stained blood smear, pink field and violet nuclei.
+        11 => Ink {
+            bg: 0xfcf3f6, raise: 0xf5e5ed, line: 0xe2c8d6, dim: 0x8d7088, fg: 0x361d3d, cpu: 0xd42e68,
+            mem: 0xac4a86, gpu: 0x6a3aae, disk: 0x3d74ad, net: 0x7c50e0,
+        },
+        _ => Ink {
+            bg: 0x100e12, raise: 0x1b181f, line: 0x342f3a, dim: 0x857d8d, fg: 0xefe8e5, cpu: 0xf5475e,
+            mem: 0xf4a261, gpu: 0xb990f6, disk: 0x5accb9, net: 0x6fabfa,
+        },
+    }
+}
+priv fn theme_name(s: State, i: u64) -> str {
+    let names = builtin()
+    if i < names.len() {
+        names[i].clone()
+    } else if i-names.len() < s.custom.len() {
+        s.custom[i-names.len()].name.clone()
+    } else {
+        "?"
+    }
+}
+priv fn theme_count(s: State) -> u64 { builtin().len()+s.custom.len() }
+priv fn theme_ink(s: State, i: u64) -> Ink {
+    let base = builtin().len()
+    if i >= base && i-base < s.custom.len() {
+        let c = colors(s.custom[i-base].hex)
+        if c.len() == 10 {
+            return Ink {
+                bg: c[0], raise: c[1], line: c[2], dim: c[3], fg: c[4], cpu: c[5], mem: c[6],
+                gpu: c[7], disk: c[8], net: c[9],
+            }
+        }
+    }
+    shades(i)
+}
+priv fn colors(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for hex in words(text) {
+        if hex.len() == 6 { out.push(std.num.parse_u64_radix(hex, 16) ?? continue) }
+    }
+    out
+}
+priv fn hue(p: Ink, k: u64) -> u64 {
+    if k == 0 {
+        p.cpu
+    } else if k == 1 {
+        p.mem
+    } else if k == 2 {
+        p.gpu
+    } else if k == 3 {
+        p.disk
+    } else {
+        p.net
+    }
+}
+/// `t` percent of the way from `a` to `b`.
+priv fn mix(a: u64, b: u64, t: u64) -> u64 {
+    let n = std.num.min(t, 100)
+    let out: u64 = 0
+    for d in [65536u64, 256, 1] { out += ((a/d%256)*(100-n)+(b/d%256)*n)/100*d }
+    out
+}
+priv fn faded(p: Ink) -> Ink {
+    Ink {
+        bg: p.bg, raise: mix(
+            p.bg, p.raise, 50,
+        ), line: mix(p.bg, p.line, 40), dim: mix(p.bg, p.dim, 32), fg: mix(p.bg, p.fg, 30),
+        cpu: mix(p.bg, p.cpu, 30), mem: mix(p.bg, p.mem, 30), gpu: mix(p.bg, p.gpu, 30), disk: mix(
+            p.bg, p.disk, 30,
+        ), net: mix(p.bg, p.net, 30)
+    }
+}
+priv fn rgb(v: u64) -> terminal.Color {
+    terminal.rgb((v/65536%256).to_u8(), (v/256%256).to_u8(), (v%256).to_u8())
+}

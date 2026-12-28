@@ -1,0 +1,36 @@
+namespace systole
+
+/// Everything a running monitor keeps between samples besides the samples themselves.
+priv struct Watch {
+    priv gpu: u64 = 0
+    priv netlink: i32 = -1
+    priv packet: Vec<u8> = Vec.filled<u8>(65536, 0)
+    priv owners: Map<u64, u64> = Map.new()
+    priv strangers: Set<u64> = Set.new()
+    priv tallies: Map<u64, Tally> = Map.new()
+    priv hunted: u64 = 0
+    priv groups: Vec<Unit> = []
+    priv physical: Vec<str> = []
+    priv walked: u64 = 0
+    priv stale: bool = false
+    priv engine: str = ""
+    /// Short-lived commands cannot wait for the slower readings to come round.
+    priv eager: bool = false
+    priv containers: Vec<DockerEntry> = []
+    priv running: str = ""
+    priv asked: u64 = 0
+}
+priv fn watch() -> Watch needs { Native } { Watch { gpu: open_gpu() } }
+
+/// One complete sample, with rates measured against the previous one.
+priv fn observe(mut w: Watch, prev: Frame) -> Frame needs { std.sys.Fs, std.sys.Env, std.os.Libc, Native } {
+    let f = collect()
+    if prev.time_ns != 0 { measure(mut f, prev) }
+    extras(mut f, prev, w.gpu)
+    if std.os.target_os() == 0u8 {
+        traffic_by_process(mut f, prev, mut w)
+        units_of(mut f, prev, mut w)
+    }
+    f.cost_us = (std.perf.now_ns()-f.time_ns)/1000
+    f
+}

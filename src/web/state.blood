@@ -1,0 +1,238 @@
+namespace systole
+
+/// Everything the page remembers. It goes in and comes out of every call, because the page keeps no other state.
+@derive(std.Json)
+pub struct Ui {
+    pub theme: u64 = 0
+    pub view: u64 = 0
+    pub sort: str = "cpu"
+    pub query: str = ""
+    pub open: str = ""
+    /// The moment on show, in milliseconds of wall clock. Zero is now.
+    pub at: u64 = 0
+    pub now: u64 = 0
+    pub first: u64 = 0
+    /// The stretch of time in the timeline. While following, `to` moves with `now`.
+    pub from: u64 = 0
+    pub to: u64 = 0
+    pub span: u64 = 600000
+    pub follow: bool = true
+    pub sel_a: u64 = 0
+    /// Size of the list in pixels, for the memory map.
+    pub w: u64 = 1000
+    pub h: u64 = 440
+    pub sel_b: u64 = 0
+    /// A change waiting for a yes.
+    pub ask: str = ""
+    pub control: bool = false
+    pub owner: bool = false
+    pub host: str = ""
+    pub os: str = ""
+    pub chip: str = ""
+    pub lost: bool = false
+    /// Settings. These stay in the browser that made them.
+    pub size: u64 = 1
+    pub tight: bool = false
+    /// Processor use counts one busy core as 100%, instead of the whole machine.
+    pub one: bool = false
+    pub side: bool = true
+    /// Columns of the process list that are switched off.
+    pub off: str = ""
+    /// The server's own settings, as it last reported them.
+    pub ms: u64 = 250
+    pub hours: u64 = 6
+}
+@derive(std.Json)
+pub struct Step {
+    pub ui: Ui
+    /// An order to send to the server, or nothing.
+    pub post: Option<Order> = .None
+}
+
+priv const SHORTEST: u64 = 5000
+priv const ROOM: u64 = 60000
+
+priv fn begin(h: Hello, saved: Ui) -> Ui {
+    let u = Ui {
+        theme: if saved.theme == NONE { h.theme } else { saved.theme%builtin().len() },
+        view: saved.view%5,
+        sort: saved.sort.clone(),
+        span: std.num.clamp(saved.span, SHORTEST, 259200000),
+        size: saved.size%3,
+        tight: saved.tight,
+        one: saved.one,
+        side: saved.side,
+        off: saved.off.clone(),
+        control: h.control,
+        owner: h.owner,
+        host: h.host.clone(),
+        os: h.os.clone(),
+        chip: h.chip.clone(),
+    }
+    if !columns_of(u.view).any({ c => c.key == u.sort }) { u.sort = "cpu" }
+    u
+}
+/// Moves the window so that it stays inside what was recorded.
+priv fn frame_window(mut u: Ui, from: i64, span: u64) {
+    let most = std.num.max(SHORTEST, sub(u.now, u.first)+ROOM/10)
+    let n = std.num.clamp(span, SHORTEST, std.num.max(most, ROOM))
+    let latest = u.now.to_i64()-n.to_i64()
+    let start = std.num.min(from, latest)
+    let floor = std.num.min(latest, u.first.to_i64()-(n/20).to_i64())
+    start = std.num.max(start, floor)
+    u.follow = start >= latest-(n/100).to_i64()
+    u.span = n
+    u.from = std.num.max(0i64, start).to_u64()
+    u.to = u.from+n
+    if u.follow { catch_up(mut u) }
+}
+/// Follows the present. A new history starts wide enough to read and grows into the wanted span.
+priv fn catch_up(mut u: Ui) {
+    u.to = u.now
+    u.from = std.num.max(sub(u.now, u.span), std.num.min(u.first, sub(u.now, std.num.min(u.span, ROOM))))
+}
+priv fn width(u: Ui) -> u64 { std.num.max(1, sub(u.to, u.from)) }
+priv fn fraction(t: str) -> f64 { std.num.parse_f64(t) ?? 0.5 }
+
+/// One thing the user did. `do` is a verb and its argument, such as `open:pid:12:34`.
+priv fn step(move u: Ui, what: str) -> Step {
+    let cut = what.find(":") ?? what.len()
+    let verb = what[0..cut].clone()
+    let arg = if cut < what.len() { what[cut+1..what.len()].clone() } else { "" }
+    let parts = arg.split(":")
+    let post: Option<Order> = .None
+    match verb {
+        "beat" => {
+            u.now = num(parts[0])
+            if parts.len() > 1 { u.first = num(parts[1]) }
+            if parts.len() > 3 { u.ms = num(parts[2]); u.hours = num(parts[3]) }
+            u.lost = false
+            if u.follow { catch_up(mut u) }
+        },
+        "lost" => u.lost = true,
+        "set" => if parts.len() == 2 {
+            match parts[0] {
+                "size" => u.size = num(parts[1])%3,
+                "tight" => u.tight = parts[1] == "1",
+                "one" => u.one = parts[1] == "1",
+                "side" => u.side = parts[1] == "1",
+                "column" => u.off = if words(u.off).contains(parts[1]) {
+                    std.text.join(words(u.off).filter({ w => w != parts[1] }), " ")
+                } else {
+                    "${u.off} ${parts[1]}".trim()
+                },
+                _ => (),
+            }
+        },
+        "size" => if parts.len() == 2 {
+            u.w = std.num.max(200, num(parts[0]))
+            u.h = std.num.max(200, num(parts[1]))
+        },
+        "open" => { u.ask = ""; u.open = if u.open == arg { "" } else { arg.clone() } },
+        "show" => { u.ask = ""; u.open = arg.clone() },
+        "close" => { u.ask = ""; u.open = "" },
+        "view" => {
+            u.view = num(arg)%5
+            u.query = ""
+            let keep = columns_of(u.view).any({ c => c.key == u.sort })
+            if !keep { u.sort = if u.view == 2 { "traffic" } else { "cpu" } }
+            if u.view == 2 { u.sort = "traffic" }
+        },
+        "sort" => u.sort = arg.clone(),
+        "query" => u.query = arg.clone(),
+        "theme" => u.theme = num(arg)%builtin().len(),
+        "window" => {
+            let n = num(arg)*1000
+            if n == 0 { n = sub(u.now, u.first)+1000 }
+            let middle = u.from+width(u)/2
+            if u.follow || n > width(u) {
+                frame_window(mut u, u.now.to_i64()-n.to_i64(), n)
+            } else {
+                frame_window(mut u, middle.to_i64()-(n/2).to_i64(), n)
+            }
+        },
+        // The moment under the pointer stays under it.
+        "zoom" => if parts.len() == 2 {
+            let f = std.f64.clamp(fraction(parts[0]), 0.2, 5.0)
+            let spot = std.f64.clamp(fraction(parts[1]), 0.0, 1.0)
+            let n = std.num.clamp(
+                (width(u).to_f64()*f).to_u64(),
+                SHORTEST,
+                std.num.max(ROOM, sub(u.now, u.first)+ROOM/10),
+            )
+            let anchor = u.from.to_f64()+width(u).to_f64()*spot
+            frame_window(mut u, (anchor-n.to_f64()*spot).to_i64(), n)
+        },
+        "pan" => frame_window(mut u, u.from.to_i64()+(width(u).to_f64()*fraction(arg)).to_i64(), width(u)),
+        "pick" => {
+            let t = u.from+(width(u).to_f64()*std.f64.clamp(fraction(arg), 0.0, 1.0)).to_u64()
+            u.ask = ""
+            u.sel_a = 0
+            u.sel_b = 0
+            // The last pixels of a live timeline mean now.
+            u.at = if u.follow && t+width(u)/200 >= u.now {
+                0
+            } else {
+                std.num.clamp(t, u.first, std.num.max(u.first, u.now))
+            }
+        },
+        "nudge" => {
+            let here = if u.at == 0 { u.now } else { u.at }
+            let size = std.num.max(250, width(u)/200)
+            u.at = if arg == "back" { std.num.max(u.first, sub(here, size)) } else { here+size }
+            if u.at >= u.now { u.at = 0 }
+            if u.at != 0 && (u.at < u.from || u.at > u.to) {
+                let span = width(u)
+                frame_window(mut u, u.at.to_i64()-(span/2).to_i64(), span)
+            }
+        },
+        "select" => if parts.len() == 2 {
+            let a = u.from+(width(u).to_f64()*std.f64.clamp(fraction(parts[0]), 0.0, 1.0)).to_u64()
+            let b = u.from+(width(u).to_f64()*std.f64.clamp(fraction(parts[1]), 0.0, 1.0)).to_u64()
+            u.sel_a = std.num.max(u.first, std.num.min(a, b))
+            u.sel_b = std.num.min(u.now, std.num.max(a, b))
+            if u.sel_b <= u.sel_a { u.sel_a = 0; u.sel_b = 0 }
+        },
+        "unselect" => { u.sel_a = 0; u.sel_b = 0 },
+        "fill" => if u.sel_b > u.sel_a {
+            let (a, b) = (u.sel_a, u.sel_b)
+            let edge = (b-a)/10
+            frame_window(mut u, sub(a, edge).to_i64(), b-a+edge*2)
+        },
+        "live" => {
+            u.at = 0
+            u.ask = ""
+            let n = width(u)
+            frame_window(mut u, u.now.to_i64()-n.to_i64(), n)
+        },
+        "ask" => if u.control { u.ask = arg.clone() },
+        "no" => u.ask = "",
+        // Harmless changes go straight out. The rest were confirmed by name first.
+        "do" | "sure" => {
+            let order = if verb == "sure" { u.ask.clone() } else { arg.clone() }
+            let mark = order.find(":") ?? 0
+            if u.control && mark > 0 && (u.at == 0 || order.starts_with("interval:") || order.starts_with("hours:")) {
+                post = .Some(Order { what: order[0..mark].clone(), id: order[mark+1..order.len()].clone() })
+            }
+            u.ask = ""
+        },
+        "key" => match arg {
+            "Escape" => if !u.ask.is_empty() {
+                u.ask = ""
+            } else if u.sel_a != 0 {
+                u.sel_a = 0
+                u.sel_b = 0
+            } else if !u.open.is_empty() {
+                u.open = ""
+            } else if u.at != 0 {
+                u.at = 0
+            },
+            "ArrowLeft" => return step(move u, "nudge:back"),
+            "ArrowRight" => return step(move u, "nudge:on"),
+            " " => { if u.at == 0 { u.at = u.now } else { return step(move u, "live") } },
+            _ => (),
+        },
+        _ => (),
+    }
+    Step { ui: move u, post: move post }
+}

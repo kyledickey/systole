@@ -1,0 +1,478 @@
+namespace systole
+
+priv fn heading(mut g: terminal.Grid, x: u64, y: u64, w: u64, title: str, note: str, color: u64, p: Ink) {
+    bold(mut g, x, y, w, title, color)
+    right(mut g, x+w, y, note, p.dim)
+}
+priv fn pair(mut g: terminal.Grid, x: u64, y: u64, w: u64, label: str, value: str, p: Ink) {
+    put(mut g, x, y, std.num.min(w, 9), label, p.dim)
+    put(mut g, x+9, y, sub(w, 9), value, p.fg)
+}
+/// Label, bar and value on one line.
+priv fn gauge(
+    mut g: terminal.Grid, x: u64, y: u64, w: u64, label: str, v: u64, top: u64, value: str, color: u64,
+    p: Ink,
+) {
+    let side = std.num.clamp(cells(value), 6, 20)
+    put(mut g, x, y, 9, label, p.dim)
+    bar(mut g, x+10, y, sub(w, 11+side), v, top, color, p)
+    right(mut g, x+w, y, value, p.fg)
+}
+
+priv fn details(
+    mut g: terminal.Grid, frames: Vec<Frame>, s: State, x: u64, y: u64, w: u64, h: u64, p: Ink,
+    mut hits: Vec<Hit>,
+) {
+    if h < 4 { return }
+    fill(mut g, x, y, w, h, rgb(p.raise))
+    hits.push(Hit { x, y, w, h, kind: 7, arg: 0 })
+    terminal.push_clip(mut g, terminal.rect(x, y, w-1, h))
+    let q = Ink { bg: p.raise, ..p }
+    let f = frames[s.pos]
+    let ix = x+2
+    let iw = w-4
+    let end = y+h
+    let inner = y+(if h > 14 { 1 } else { 0 })
+    if s.focus == 0 && s.view == 1 { pane_unit(mut g, frames, s, ix, inner, iw, end, q, mut hits) }
+    else if s.focus == 0 && s.view == 2 { pane_app(mut g, frames, s, ix, inner, iw, end, q) }
+    else if s.focus == 0 { process(mut g, frames, s, ix, y+(if h > 14 { 1 } else { 0 }), iw, end, q, mut hits) }
+    else {
+        let top = y+(if h > 14 { 1 } else { 0 })
+        if s.focus == 1 { pane_cpu(mut g, f, s, ix, top, iw, end, q) }
+        if s.focus == 2 { pane_memory(mut g, f, s, ix, top, iw, end, q) }
+        if s.focus == 3 { pane_gpu(mut g, f, s, ix, top, iw, end, q) }
+        if s.focus == 4 { pane_disk(mut g, f, ix, top, iw, end, q) }
+        if s.focus == 5 { pane_network(mut g, f, s, ix, top, iw, end, q) }
+    }
+    terminal.pop_clip(mut g)
+}
+
+priv fn task_at(f: Frame, pid: u64, start: u64) -> u64 {
+    for i in 0..f.tasks.len() { if f.tasks[i].pid == pid && f.tasks[i].start == start { return i } }
+    NONE
+}
+priv fn state_word(t: str) -> str {
+    match t {
+        "R" => "running",
+        "S" => "sleeping",
+        "D" => "waiting on disk",
+        "T" => "paused",
+        "t" => "traced",
+        "Z" => "zombie",
+        "I" => "idle",
+        _ => t.clone(),
+    }
+}
+priv fn lineage(f: Frame, s: State, t: Task) -> str {
+    let names: Vec<str> = []
+    let at = t.parent
+    for _ in 0..6 {
+        let found = for o in f.tasks {
+            if o.pid == at && at != 0 {
+                names.push(info_name(s, o))
+                at = o.parent
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { break }
+    }
+    names.reverse()
+    std.text.join(names, " › ")
+}
+
+priv fn held(f: Frame, pids: Map<u64, bool>, mem: bool) -> u64 {
+    let v: u64 = 0
+    for o in f.tasks { if pids.contains(o.pid) { v += if mem { o.rss } else { o.load10 } } }
+    v
+}
+priv fn process(
+    mut g: terminal.Grid, frames: Vec<Frame>, s: State, x: u64, top: u64, w: u64, end: u64, p: Ink,
+    mut hits: Vec<Hit>,
+) {
+    let f = frames[s.pos]
+    let rows = rows_for(f, s)
+    if rows.is_empty() { return }
+    let r = rows[locate(rows, f, s)]
+    let t = f.tasks[r.id]
+    let y = top
+    let name = info_name(s, t)
+    heading(mut g, x, y, w, name, if r.n > 1 { "${r.n} processes" } else { "pid ${t.pid}" }, p.fg, p)
+    y += 1
+    let small = end-top < 15
+    if s.info.get_view(t.pid) is .Some(k) {
+        if k.start == t.start && r.n == 1 {
+            let line: u64 = 0
+            let rest = k.args.clone()
+            while !rest.is_empty() && line < (if small { 1 } else { 2 }) {
+                put(mut g, x, y, w, rest, p.dim)
+                y += 1
+                line += 1
+                let skip: u64 = 0
+                let at: u64 = 0
+                for c in rest.chars() {
+                    if skip == w { break }
+                    skip += 1
+                    at += if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+                }
+                rest = rest[std.num.min(at, rest.len())..rest.len()].clone()
+            }
+        }
+    }
+    let close = end-1
+    if !small { y += 1 }
+    // Both traces share the timeline's zoom, so spikes line up with the vitals above.
+    let last = view_end(s, frames.len(), w)
+    let live: Map<u64, bool> = Map.new()
+    for m in r.members { live.insert(f.tasks[m].pid, true) }
+    let tall: u64 = if end-top >= 24 { 4 } else if end-top >= 19 { 3 } else if small { 1 } else { 2 }
+    let cpu = history(frames, last, s.zoom, w, { fr => held(fr, live, false) })
+    let mem = history(frames, last, s.zoom, w, { fr => held(fr, live, true) })
+    let shown_cpu = if s.share { r.cpu/std.num.max(1, f.cores) } else { r.cpu }
+    bold(mut g, x, y, w, "${dec(shown_cpu)}%", p.cpu)
+    put(mut g, x+8, y, 8, "cpu", p.dim)
+    right(mut g, x+w, y, "peak ${peak_of(cpu)/10}%", p.dim)
+    wave(mut g, x, y+1, w, tall, cpu, std.num.max(200, peak_of(cpu)), p.cpu, s.styles[0]%3, p)
+    y += tall+1
+    if y+3 >= close { return }
+    bold(mut g, x, y, w, units(r.rss), p.mem)
+    put(mut g, x+8, y, 12, "memory", p.dim)
+    right(mut g, x+w, y, "${dec(rate(r.rss, f.total, 1000))}% of ram", p.dim)
+    if !small {
+        let half = std.num.max(1, tall/2)
+        wave(mut g, x, y+1, w, half, mem, std.num.max(1, peak_of(mem)*5/4), p.mem, s.styles[1]%3, p)
+        y += half
+    }
+    y += 2
+    let actions = !s.frozen && r.n == 1
+    let stop = if actions { sub(close, 2) } else { close }
+    if r.n > 1 {
+        let left = std.num.min(r.members.len(), sub(stop, y))
+        for i in 0..left {
+            let m = f.tasks[r.members[i]]
+            right(mut g, x+7, y, "${m.pid}", p.dim)
+            if s.info.get_view(m.pid) is .Some(k) {
+                put(mut g, x+9, y, sub(w, 26), if k.args.is_empty() { k.name } else { k.args }, p.fg)
+            }
+            right(mut g, x+w-8, y, dec(m.load10), if m.load10 > 0 { p.cpu } else { p.dim })
+            right(mut g, x+w, y, units(m.rss), p.mem)
+            y += 1
+        }
+        if y < end { put(mut g, x, close, w, "enter  show them one by one", p.dim) }
+        return
+    }
+    let spent = t.ticks/std.num.max(1, f.hz)
+    let user = ""
+    if s.info.get_view(t.pid) is .Some(k) { user = k.user.clone() }
+    let born = t.start/std.num.max(1, f.hz)
+    let facts: Vec<(str, str)> = [
+        ("state", state_word(t.state)),
+        ("user", move user),
+        ("running", age(sub(f.uptime, born))),
+        ("cpu time", age(spent)),
+        ("threads", "${t.threads}"),
+        ("nice", "${t.nice}"),
+    ]
+    let half = w/2
+    for i in 0..facts.len() {
+        if i%2 == 0 && y >= stop { break }
+        pair(mut g, x+(i%2)*half, y, half-1, facts[i].0, facts[i].1, p)
+        if i%2 == 1 { y += 1 }
+    }
+    if s.probe.pid == t.pid && s.probe.start == t.start && !s.frozen {
+        let b = s.probe
+        if y < stop && b.io {
+            pair(mut g, x, y, half-1, "reads", "${units(b.read_rate)}/s", p)
+            pair(mut g, x+half, y, half-1, "writes", "${units(b.write_rate)}/s", p)
+            y += 1
+        }
+        if y < stop && b.files > 0 {
+            pair(mut g, x, y, half-1, "files", "${b.files} open", p)
+            pair(mut g, x+half, y, half-1, "swapped", units(b.swap), p)
+            y += 1
+        }
+        for c in f.gpus {
+            for d in c.clients {
+                if d.pid == t.pid && y < stop {
+                    pair(mut g, x, y, w, "vram", "${units(d.bytes)} on ${c.name}", p)
+                    y += 1
+                }
+            }
+        }
+        if y < stop && t.down+t.up > 0 {
+            pair(mut g, x, y, half-1, "down", "${units(t.down)}/s", p)
+            pair(mut g, x+half, y, half-1, "up", "${units(t.up)}/s", p)
+            y += 1
+        }
+        if y < stop && !b.unit.is_empty() {
+            pair(mut g, x, y, w, "service", terminal.sanitize(b.unit), p)
+            y += 1
+        }
+        if y < stop && !b.folder.is_empty() { pair(mut g, x, y, w, "folder", b.folder, p); y += 1 }
+    }
+    let family = lineage(f, s, t)
+    if y < stop && !family.is_empty() { pair(mut g, x, y, w, "from", family, p) }
+    if actions {
+        let at = chip(mut g, x, close-1, "x", "end", p, mut hits, 'x')
+        at = chip(mut g, at, close-1, "z", if t.state == "T" { "resume" } else { "pause" }, p, mut hits, 'z')
+        let _ = chip(mut g, at, close-1, "n", "lower priority", p, mut hits, 'n')
+    }
+}
+
+priv fn pane_cpu(mut g: terminal.Grid, f: Frame, s: State, x: u64, top: u64, w: u64, end: u64, p: Ink) {
+    let y = top
+    heading(
+        mut g,
+        x,
+        y,
+        w,
+        if s.chip.is_empty() { "Processor" } else { s.chip },
+        "${f.cores} threads",
+        p.cpu,
+        p,
+    )
+    y += 2
+    for m in f.modes {
+        if y < end { gauge(mut g, x, y, w, m.name, m.first, 1000, "${dec(m.first)}%", p.cpu, p); y += 1 }
+    }
+    put(mut g, x, y, w, "load      ${f.load}     ${f.running} runnable", p.dim)
+    y += 2
+    let rows = sub(end, y+1)
+    if rows == 0 || f.cores == 0 { return }
+    let cols = std.num.clamp((f.cores+rows-1)/rows, 1, std.num.max(1, w/14))
+    // Two columns read better than one long one even when there is height to spare.
+    if cols == 1 && f.cores > 8 { cols = 2 }
+    let lines = (f.cores+cols-1)/cols
+    let each = (w+2)/cols
+    for i in 0..f.cores {
+        let line = y+i%lines
+        if line >= end || i/lines >= cols { continue }
+        let at = x+i/lines*each
+        let v = f.cpu[i+1].first
+        let speed = each >= 24 && i < f.clocks.len()
+        right(mut g, at+2, line, "$i", p.dim)
+        let tail: u64 = if speed { 13 } else { 6 }
+        bar(mut g, at+3, line, sub(each, tail+5), v, 1000, p.cpu, p)
+        right(mut g, at+each-2-(if speed { 7 } else { 0 }), line, "${v/10}%", p.fg)
+        if speed { right(mut g, at+each-2, line, "${f.clocks[i]/1000}.${f.clocks[i]%1000/100}G", p.dim) }
+    }
+    y += lines+1
+    for line in f.sensors {
+        if y >= end { break }
+        let kv = line.split("|")
+        if kv.len() != 2 { continue }
+        put(mut g, x, y, w-10, terminal.sanitize(kv[0]), p.dim)
+        right(mut g, x+w, y, terminal.sanitize(kv[1]), p.fg)
+        y += 1
+    }
+}
+
+priv fn pane_memory(mut g: terminal.Grid, f: Frame, s: State, x: u64, top: u64, w: u64, end: u64, p: Ink) {
+    let y = top
+    let used = sub(f.total, f.available)
+    heading(mut g, x, y, w, "Memory", "${units(f.total)} installed", p.mem, p)
+    y += 2
+    let a = std.num.min(w, rate(used, f.total, w))
+    let b = std.num.min(w-a, rate(std.num.min(f.cached, f.available), f.total, w))
+    let light = mix(p.bg, p.mem, 40)
+    put(mut g, x, y, w, std.text.repeat("█", w), p.line)
+    put(mut g, x+a, y, b, std.text.repeat("█", b), light)
+    put(mut g, x, y, a, std.text.repeat("█", a), p.mem)
+    y += 1
+    put(mut g, x, y, w, "■ used ${units(used)}", p.mem)
+    put(mut g, x+w/3+2, y, w/3, "■ cache ${units(f.cached)}", light)
+    right(mut g, x+w, y, "free ${units(f.available)}", p.dim)
+    y += 2
+    if f.swap > 0 {
+        gauge(
+            mut g,
+            x,
+            y,
+            w,
+            "swap",
+            sub(f.swap, f.swap_free),
+            f.swap,
+            "${units(sub(f.swap, f.swap_free))} of ${units(f.swap)}",
+            p.mem,
+            p,
+        )
+        y += 1
+    }
+    pair(mut g, x, y, w/2, "shared", " ${units(f.shared)}", p)
+    pair(mut g, x+w/2, y, w/2, "unsaved", " ${units(f.dirty)}", p)
+    y += 2
+    if y+1 >= end { return }
+    put(mut g, x, y, w, "held by", p.dim)
+    y += 1
+    let rows = grouped(f, s)
+    for r in rows {
+        if y+1 >= end { break }
+        let name = info_name(s, f.tasks[r.id])
+        put(mut g, x, y, 16, name, p.fg)
+        if r.n > 1 { right(mut g, x+21, y, "×${r.n}", p.dim) }
+        bar(mut g, x+23, y, sub(w, 31), r.rss, std.num.max(1, rows[0].rss), p.mem, p)
+        right(mut g, x+w, y, units(r.rss), p.fg)
+        y += 1
+    }
+}
+/// Every process folded by name, largest first, regardless of the table's own filter.
+priv fn grouped(f: Frame, s: State) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let seen: Map<str, u64> = Map.new()
+    for i in 0..f.tasks.len() {
+        let name = info_name(s, f.tasks[i])
+        if seen.lookup(name) is .Some(at) {
+            rows[at].n += 1
+            rows[at].rss += f.tasks[i].rss
+            continue
+        }
+        seen.insert(move name, rows.len())
+        rows.push(Row { id: i, rss: f.tasks[i].rss })
+    }
+    rows.sort_by { a, b => b.rss.cmp(a.rss) }
+    rows
+}
+
+priv fn pane_gpu(mut g: terminal.Grid, f: Frame, s: State, x: u64, top: u64, w: u64, end: u64, p: Ink) {
+    let y = top
+    for c in f.gpus {
+        if y+4 >= end { break }
+        heading(mut g, x, y, w, c.name, if c.temp10 > 0 { "${c.temp10/10}°C" } else { "" }, p.gpu, p)
+        y += 1
+        gauge(mut g, x, y, w, "busy", c.busy10, 1000, "${c.busy10/10}%", p.gpu, p)
+        gauge(
+            mut g,
+            x,
+            y+1,
+            w,
+            "vram",
+            c.used,
+            std.num.max(1, c.total),
+            "${units(c.used)} of ${units(c.total)}",
+            p.gpu,
+            p,
+        )
+        y += 2
+        if c.limit10 > 0 {
+            gauge(
+                mut g,
+                x,
+                y,
+                w,
+                "power",
+                c.watts10,
+                c.limit10,
+                "${c.watts10/10} of ${c.limit10/10} W",
+                p.gpu,
+                p,
+            )
+            y += 1
+        }
+        put(mut g, x, y, 9, "clock", p.dim)
+        put(
+            mut g,
+            x+10,
+            y,
+            w,
+            "${c.mhz} MHz${if c.limit10 > 0 { if c.fan > 0 { "    fan ${c.fan}%" } else { "    fan off" } } else { "" }}",
+            p.fg,
+        )
+        y += 1
+        for d in c.clients {
+            if y+1 >= end { break }
+            let name = "pid ${d.pid}"
+            let i: u64 = 0
+            while i < f.tasks.len() {
+                if f.tasks[i].pid == d.pid { name = info_name(s, f.tasks[i]); break }
+                i += 1
+            }
+            put(mut g, x+10, y, w-20, name, p.dim)
+            right(mut g, x+w, y, units(d.bytes), p.dim)
+            y += 1
+        }
+        y += 1
+    }
+}
+
+priv fn pane_disk(mut g: terminal.Grid, f: Frame, x: u64, top: u64, w: u64, end: u64, p: Ink) {
+    let y = top
+    heading(mut g, x, y, w, "Storage", "", p.disk, p)
+    y += 2
+    for m in f.mounts {
+        if y+2 >= end { break }
+        let used = rate(m.used, m.total, 1000)
+        put(mut g, x, y, w-20, terminal.sanitize(m.path), p.fg)
+        right(mut g, x+w, y, "${m.kind}   ${units(sub(m.total, m.used))} free", p.dim)
+        bar(mut g, x, y+1, w-6, used, 1000, if used >= 900 { p.cpu } else { p.disk }, p)
+        right(mut g, x+w, y+1, "${used/10}%", p.fg)
+        y += 3
+    }
+    if y+2 >= end { return }
+    put(mut g, x, y, w, "device", p.dim)
+    right(mut g, x+w-18, y, "busy", p.dim)
+    right(mut g, x+w-9, y, "read/s", p.dim)
+    right(mut g, x+w, y, "write/s", p.dim)
+    y += 1
+    for d in f.disks {
+        if y >= end { break }
+        if d.a+d.b == 0 { continue }
+        put(mut g, x, y, w-26, terminal.sanitize(d.name), if layered(d.name) { p.dim } else { p.fg })
+        right(mut g, x+w-18, y, "${d.busy10/10}%", if d.busy10 >= 500 { p.cpu } else { p.dim })
+        right(mut g, x+w-9, y, units(d.first), if d.first > 0 { p.disk } else { p.dim })
+        right(mut g, x+w, y, units(d.second), if d.second > 0 { p.disk } else { p.dim })
+        y += 1
+    }
+}
+
+priv fn pane_network(mut g: terminal.Grid, f: Frame, s: State, x: u64, top: u64, w: u64, end: u64, p: Ink) {
+    let y = top
+    heading(
+        mut g,
+        x,
+        y,
+        w,
+        "Network",
+        if s.probe.open > 0 { "${s.probe.open} connections" } else { "" },
+        p.net,
+        p,
+    )
+    y += 2
+    put(mut g, x, y, w, "interface", p.dim)
+    right(mut g, x+w-26, y, "down/s", p.dim)
+    right(mut g, x+w-18, y, "up/s", p.dim)
+    right(mut g, x+w-9, y, "in", p.dim)
+    right(mut g, x+w, y, "out", p.dim)
+    y += 1
+    let rows = f.networks.clone()
+    rows.sort_by { a, b =>
+        if layered(a.name) != layered(b.name) {
+            layered(a.name).cmp(layered(b.name))
+        } else {
+            (b.a+b.b).cmp(a.a+a.b)
+        }
+    }
+    let keep = if s.probe.ports.is_empty() { 0 } else { 4 }
+    for r in rows {
+        if y+keep >= end { break }
+        if r.a+r.b == 0 { continue }
+        put(mut g, x, y, sub(w, 33), terminal.sanitize(r.name), if layered(r.name) { p.dim } else { p.fg })
+        right(mut g, x+w-26, y, units(r.first), if r.first > 0 { p.net } else { p.dim })
+        right(mut g, x+w-18, y, units(r.second), if r.second > 0 { p.net } else { p.dim })
+        right(mut g, x+w-9, y, units(r.a), p.dim)
+        right(mut g, x+w, y, units(r.b), p.dim)
+        y += 1
+    }
+    if keep == 0 || y+3 >= end { return }
+    y += 1
+    put(mut g, x, y, w, "listening on", p.dim)
+    y += 1
+    let at = x
+    for n in s.probe.ports {
+        let t = "$n"
+        if at+t.len() > x+w { at = x; y += 1 }
+        if y >= end { break }
+        put(mut g, at, y, 8, t, p.fg)
+        at += t.len()+2
+    }
+}

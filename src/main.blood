@@ -1,0 +1,363 @@
+namespace systole
+
+priv fn retain(mut frames: Vec<Frame>, move f: Frame, cap: u64) {
+    if frames.len() >= cap { let _ = frames.try_remove(0) }
+    let n = frames.len()
+    if n > 0 {
+        f.seq = frames[n-1].seq+1
+        thin(mut frames[n-1])
+    }
+    if f.vitals.is_empty() { f.vitals = vitals(f) }
+    frames.push(move f)
+}
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, std.sys.ProcSys } {
+        try { command_line(std.os.args())? } catch {
+            // A closed pipe, as in `systole top | head -3`, is a normal way to finish.
+            std.sys.IoError { kind, .. } => if kind is .BrokenPipe { 0u8 } else { 1 }
+        }
+    }
+    }
+}
+priv fn complain(text: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("systole: $text"); 2 }
+
+priv fn command_line(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Signals,
+    std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, std.os.ExitCleanup,
+    terminal.HostSys, Native,
+} fails {
+    std.sys.IoError
+} {
+    let pen = Pen {}
+    let err = Pen {}
+    let plain = std.sys.Env.var("NO_COLOR") ?? ""
+    if std.os.target_os() == 0u8 || std.os.target_os() == 1u8 {
+        pen.on = plain.is_empty() && Native.tty(1) == 1
+        err.on = plain.is_empty() && Native.tty(2) == 1
+    }
+    let columns = num(std.sys.Env.var("COLUMNS") ?? "")
+    if pen.on || err.on {
+        let size = std.os.term_winsize(if pen.on { 1 } else { 2 }) ?? std.sys.Winsize {
+            rows: 0, cols: 0, x_pixels: 0, y_pixels: 0,
+        }
+        if size.cols > 0 { columns = size.cols.to_u64() }
+    }
+    if columns >= 40 { pen.width = columns; err.width = columns }
+    let a = match parse_args(args) { .Ok(a) => a, .Err(why) => return complain(why) }
+    if has(a, "version") { std.sys.Stdio.write_out("systole $VERSION\n")?; return 0 }
+    if a.verb == "help" || has(a, "help") {
+        let name = if a.verb == "help" {
+            if a.words.is_empty() { "" } else { a.words[0].clone() }
+        } else {
+            a.verb.clone()
+        }
+        if name.is_empty() { std.sys.Stdio.write_out(overview_help(pen))?; return 0 }
+        let at = verb_at(name)
+        if at == NONE { return complain("There is no command called $name. See systole help") }
+        std.sys.Stdio.write_out(verb_help(pen, verbs()[at]))?
+        return 0
+    }
+    let json = has(a, "json")
+    let limit = flag_num(a, "limit", 15)
+    if a.verb.is_empty() || a.verb == "replay" {
+        let frames: Vec<Frame> = []
+        let cap = flag_num(a, "history", 480)
+        if a.verb == "replay" {
+            if a.words.len() != 1 { return complain("Say which recording to open: systole replay FILE") }
+            if !(replay_file(a.words[0], cap, mut frames) ?? false) {
+                return complain("${a.words[0]} is not a readable recording")
+            }
+        } else if !a.words.is_empty() { return complain("Unexpected ${a.words[0]}. See systole help") }
+        return interactive(move frames, cap, a)
+    }
+    let v = verbs()[verb_at(a.verb)]
+    let needed = if v.args.is_empty() || v.args.starts_with("[") { 0u64 } else { words(v.args).len() }
+    let most = if v.name == "run" { NONE } else { words(v.args).len() }
+    if a.words.len() < needed { return complain("Missing ${v.args}. See systole help ${v.name}") }
+    if a.words.len() > most { return complain("Unexpected ${a.words[most]}. See systole help ${v.name}") }
+    let text = if a.words.is_empty() { "" } else { a.words[0].clone() }
+
+    if a.verb == "schema" {
+        std.sys.Stdio.write_out(if json {
+            "${std.json.encode(schema())}\n"
+        } else {
+            let rows: Vec<Vec<str>> = []
+            for s in schema() { rows.push([s.field.clone(), s.meaning.clone()]) }
+            grid(pen, ["field", "meaning"], rows, [shades(0).cpu, 0])
+        })?
+        return 0
+    }
+    if a.verb == "diff" {
+        let was = std.json.decode<Frame>(read(text)) ?? return complain("$text is not a file from systole status --json")
+        let now = std.json.decode<Frame>(read(a.words[1])) ?? return complain("${a.words[1]} is not a file from systole status --json")
+        let d = changes(was, now)
+        std.sys.Stdio.write_out(if json { "${std.json.encode(d)}\n" } else { diff_text(pen, d) })?
+        return 0
+    }
+    if a.verb == "run" {
+        if std.os.target_os() == 2u8 { return complain("run does not work on Windows yet") }
+        let r = match measure_run(a.words, flag_num(a, "interval", 100), json) {
+            .Ok(r) => r,
+            .Err(why) => { let _ = complain(why); return 127 },
+        }
+        let past = past_runs()
+        let was: Option<Run> = .None
+        for o in past { if o.command == r.command && o.folder == r.folder { was = .Some(o.clone()) } }
+        if !has(a, "no-save") {
+            if (try remember(r, past)).is_err() {
+                std.sys.Stdio.eprintln("systole: could not save this run to ${runs_path()}")
+            }
+        }
+        let code = r.exit.to_u8()
+        if json { std.sys.Stdio.write_out("${std.json.encode(RunReport { run: r, previous: was })}\n")? }
+        else { std.sys.Stdio.eprintln(run_text(err, r, was)) }
+        return code
+    }
+    if a.verb == "runs" {
+        let all = past_runs()
+        let list = all.slice(sub(all.len(), limit), all.len())
+        std.sys.Stdio.write_out(if json { "${std.json.encode(list)}\n" } else { runs_text(pen, list, all) })?
+        return 0
+    }
+
+    if a.verb == "record" { return record(a)? }
+    if a.verb == "serve" { return serve(a, err, json) }
+    let w = watch()
+    w.eager = true
+    let s = State {}
+    if std.os.target_os() == 0u8 { introduce(mut s) }
+    if a.verb == "end" || a.verb == "pause" || a.verb == "resume" || a.verb == "renice" {
+        let pid = std.num.parse_u64(text) ?? return complain("$text is not a process id. Find one with systole top $text")
+        let f = collect()
+        f.monitor_pid = if std.os.target_os() == 2u8 { 0 } else { Native.self_pid().to_u64() }
+        learn(mut s, f)
+        for t in f.tasks {
+            if t.pid != pid { continue }
+            s.pick = pid
+            s.pick_start = t.start
+            action(mut s, f, match a.verb { "end" => 'x', "pause" => 's', "resume" => 'r', _ => 'n' })
+            if s.pending != 0 { confirm(mut s, if has(a, "force") { 'k' } else { 'y' }) }
+            if s.notice.starts_with("Done") || s.notice.contains("now runs") || s.notice == "Request sent" {
+                std.sys.Stdio.write_out("${s.notice}\n")?
+                return 0
+            }
+            std.sys.Stdio.eprintln("systole: ${if s.notice.is_empty() { "That process cannot be changed" } else { s.notice }}")
+            return 1
+        }
+        std.sys.Stdio.eprintln("systole: No process has id $pid")
+        return 1
+    }
+    if a.verb == "start" || a.verb == "stop" || a.verb == "restart" || a.verb == "logs" {
+        let f = observe(mut w, Frame {})
+        let at = unit_at(f, text)
+        if at == NONE {
+            return complain("$text does not match exactly one service or container. See systole services $text")
+        }
+        if a.verb == "logs" {
+            let lines = unit_logs(f.units[at], w, flag_num(a, "limit", 50))
+            std.sys.Stdio.write_out(if json {
+                "${std.json.encode(lines)}\n"
+            } else if lines.is_empty() {
+                "No log lines\n"
+            } else {
+                "${std.text.join(lines, "\n")}\n"
+            })?
+            return 0
+        }
+        let said = unit_action(f.units[at], a.verb, w)
+        let good = said.starts_with("Done") || said.starts_with("Star") || said.starts_with("Stopping") || said.starts_with("Restarting")
+        if good { std.sys.Stdio.write_out("$said\n")?; return 0 }
+        std.sys.Stdio.eprintln("systole: $said")
+        return 1
+    }
+    if a.verb == "inspect" {
+        let pid = std.num.parse_u64(text) ?? return complain("$text is not a process id. Find one with systole top $text")
+        let .Some(d) = detail_of(mut s, mut w, pid) else {
+            std.sys.Stdio.eprintln("systole: No process has id $pid")
+            return 1
+        }
+        std.sys.Stdio.write_out(if json { "${std.json.encode(d.0)}\n" } else { detail_text(pen, d.0) })?
+        return 0
+    }
+    let span: u64 = if a.verb == "why" || a.verb == "net" { flag_num(a, "seconds", 2)*1000 } else { 500 }
+    let frames = watch_for(mut w, span)
+    let f = frames[frames.len()-1]
+    learn(mut s, f)
+    let sort = if has(a, "sort") { flag_text(a, "sort") } else { "cpu" }
+    if a.verb == "top" && sort == "disk" {
+        return complain("top cannot sort by disk. systole services --sort disk can")
+    }
+    if a.verb == "services" && sort == "network" {
+        return complain("services cannot sort by network. systole net shows it by app")
+    }
+    let result = ""
+    match a.verb {
+        "status" => result = if json { std.json.encode(f) } else { status_text(pen, frames, s) },
+        "top" => if json {
+            let list: Vec<Proc> = []
+            for i in chosen_tasks(f, s, text, sort, limit) { list.push(proc_of(s, f.tasks[i])) }
+            result = std.json.encode(list)
+        } else {
+            result = top_text(pen, f, s, text, sort, limit)
+        },
+        "services" => {
+            let list = chosen_units(f, text, sort, flag_num(a, "limit", 200))
+            if json {
+                let out: Vec<Service> = []
+                for u in list { out.push(service_of(u)) }
+                result = std.json.encode(out)
+            } else {
+                result = services_text(pen, list)
+            }
+        },
+        "net" => {
+            let r = net_report(frames, s, limit)
+            result = if json { std.json.encode(r) } else { net_text(pen, r, f, s) }
+        },
+        "disks" => result = if json {
+            std.json.encode(DiskReport { mounts: f.mounts.clone(), devices: f.disks.clone() })
+        } else {
+            disks_text(pen, f)
+        },
+        "gpu" => result = if json { std.json.encode(f.gpus) } else { gpu_text(pen, f, s) },
+        "doctor" => result = if json {
+            std.json.encode(health(f))
+        } else {
+            "${std.text.join(health(f), "\n")}\n"
+        },
+        _ => {
+            let found = diagnose(frames, frames.len()-1)
+            result = if json {
+                std.json.encode(WhyReport { healthy: found.is_empty(), condition: condition(f), findings: found.clone() })
+            } else {
+                "${quiet(pen, condition(f))}\n\n${verdict(pen, frames, false)}"
+            }
+            std.sys.Stdio.write_out(if json { "$result\n" } else { result })?
+            return if found.is_empty() { 0 } else if found[0].level == 3 { 1 } else { 0 }
+        },
+    }
+    std.sys.Stdio.write_out(if json { "$result\n" } else { result })?
+    0
+}
+
+priv fn record(a: Args) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.os.Libc, Native,
+} fails {
+    std.sys.IoError
+} {
+    let ms = flag_num(a, "interval", 250)
+    let count = flag_num(a, "count", NONE)
+    let to = if a.words.is_empty() || a.words[0] == "-" { "" } else { a.words[0].clone() }
+    if !to.is_empty() {
+        if std.sys.Fs.exists(to) ?? false { return complain("$to already exists. Choose another name") }
+    }
+    // First of all, because the NVIDIA library starts threads that would otherwise take the signal and die.
+    let guard = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try std.sys.Signals.close(move guard) }
+    let w = watch()
+    if to.is_empty() {
+        let _ = samples(ms, count, mut w, guard) { line => std.sys.Stdio.write_out(line)? }?
+        return 0
+    }
+    let file = std.sys.Fs.open(to, .CreateNew)?
+    defer { let _ = try std.sys.Fs.close(move file) }
+    let n = samples(ms, count, mut w, guard) { line => std.sys.Fs.write_all(file, line)? }?
+    std.sys.Stdio.eprintln("Saved $n samples to $to. Open it with systole replay $to")
+    0
+}
+/// Hands over one line of JSON per sample until the count is reached or a signal arrives.
+priv fn samples(ms: u64, count: u64, mut w: Watch, guard: std.sys.SignalWatcher, put_line: [u8] -> () fails E) -> u64 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Signals, std.os.Libc, Native,
+} fails E {
+    let prev = observe(mut w, Frame {})
+    let n: u64 = 0
+    while n < count {
+        let left = sub(prev.time_ns+ms*1000000, std.perf.now_ns())
+        if (std.sys.Signals.wait(guard, .Some(left)) ?? .None).is_some() { break }
+        let f = observe(mut w, prev)
+        put_line(std.bytes.of_str("${std.json.encode(f)}\n").view_of())?
+        prev = move f
+        n += 1
+    }
+    n
+}
+
+@derive(std.Json)
+priv struct Meaning {
+    priv field: str
+    priv meaning: str
+}
+priv fn schema() -> Vec<Meaning> {
+    let out: Vec<Meaning> = []
+    for m in [
+        ("time_ns, elapsed_ns", "Monotonic clock, and nanoseconds since the sample before"),
+        ("vitals", "CPU, memory and GPU in tenths of a percent, then disk and network in bytes per second"),
+        ("cpu", "The whole processor first, then each thread. first is tenths of a percent busy"),
+        ("total, available, cached, swap, swap_free", "Bytes"),
+        (
+            "pressure",
+            "Share of the last 10 s that work stalled, in tenths of a percent: cpu, memory, memory for all, io, io for all",
+        ),
+        (
+            "disks",
+            "a and b are total bytes read and written, first and second the same per second, busy10 tenths of a percent",
+        ),
+        ("networks", "a and b are total bytes received and sent, first and second the same per second"),
+        (
+            "tasks.cpu10",
+            "Tenths of a percent of one core since the last sample. load10 is the same, smoothed over a second",
+        ),
+        ("tasks.rss", "Resident memory in bytes"),
+        ("tasks.start", "Identifies the process together with pid, because pids are reused"),
+        ("tasks.down, tasks.up", "TCP bytes per second outside this machine"),
+        (
+            "units",
+            "Services and containers. cpu10 is tenths of a percent of one core, memory includes file cache",
+        ),
+        ("gpus", "busy10, temp10 and watts10 are tenths. used and total are bytes"),
+    ] { out.push(Meaning { field: m.0.clone(), meaning: m.1.clone() }) }
+    out
+}
+priv fn diff_text(pen: Pen, d: Changes) -> str {
+    let p = shades(0)
+    let rows: Vec<Vec<str>> = []
+    for t in d.started { rows.push(["started", "${t.pid}", units(t.rss), terminal.sanitize(t.name)]) }
+    for t in d.exited { rows.push(["exited", "${t.pid}", units(t.rss), terminal.sanitize(t.name)]) }
+    for i in 0..std.num.min(20, d.rss_growth.len()) {
+        let g = d.rss_growth[i]
+        rows.push(["grew", "${g.pid}", "+${units(g.bytes)}", terminal.sanitize(g.name)])
+    }
+    if rows.is_empty() { return "Nothing changed\n" }
+    grid(pen, ["change", ">pid", ">memory", "name"], rows, [p.cpu, 1, p.mem, 0])
+}
+
+priv fn replay_file(path: str, cap: u64, mut frames: Vec<Frame>) -> bool needs {
+    std.sys.Fs
+} fails {
+    std.sys.IoError
+} {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer { let _ = try std.sys.Fs.close(move file) }
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_some(file, mut chunk)?
+        let start: u64 = 0
+        for i in 0..=n {
+            if i < n && chunk.view_of()[i] != 10 { continue }
+            line.push_bytes(chunk.view_of()[start..i])
+            if line.len() > 67108864 { return false }
+            if i == n && n > 0 { break }
+            if line.len() != 0 {
+                let text = line.to_str() ?? return false
+                let f = std.json.decode<Frame>(text) ?? return false
+                retain(mut frames, move f, cap)
+                line.clear()
+            }
+            start = i+1
+        }
+        if n == 0 { return !frames.is_empty() }
+    }
+}

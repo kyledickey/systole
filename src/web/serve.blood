@@ -1,0 +1,634 @@
+namespace systole
+
+/// One browser connection. Descriptors stay raw because a map holds only plain values.
+priv struct Conn {
+    priv inbox: std.bytes.Bytes
+    priv outbox: std.bytes.Bytes
+    /// Arrived on the loopback listener.
+    priv local: bool
+    /// Receives every sample.
+    priv live: bool = false
+    priv closing: bool = false
+    priv seen: u64 = 0
+}
+priv struct Request {
+    priv method: str = ""
+    priv path: str = ""
+    priv query: Map<str, str> = Map.new()
+    priv heads: Map<str, str> = Map.new()
+    priv body: str = ""
+}
+/// Who is asking. A paired device may only look unless serve was started with --control.
+priv const NOBODY: u64 = 0
+priv const VIEWER: u64 = 1
+priv const OPERATOR: u64 = 2
+priv const OWNER: u64 = 3
+
+priv struct Server {
+    priv a: Archive
+    priv frames: Vec<Frame> = []
+    /// Wall clock of each frame.
+    priv stamps: Vec<u64> = []
+    priv s: State
+    priv w: Watch
+    priv probes: Map<u64, Probe> = Map.new()
+    priv conns: Map<i32, Conn> = Map.new()
+    priv sessions: Vec<(str, u64)> = []
+    priv port: u64
+    /// Where settings changed on the page are saved. Empty saves nothing.
+    priv path: str = ""
+    /// Address other devices reach, empty when only this computer may connect.
+    priv shared: str = ""
+    priv control: bool = false
+    priv key: str = ""
+    /// Opens the page once, then stops working, because other accounts can read a browser's command line.
+    priv door: str = ""
+    priv code: str = ""
+    priv misses: u64 = 0
+    priv locked: u64 = 0
+}
+priv const NEAR: u64 = 9223372036854775808
+priv const FAR: u64 = 9223372036854775809
+priv const MOST: u64 = 96
+
+@derive(Copy)
+priv enum Moved { Some { n: u64 }, Blocked, Ended }
+
+priv fn receive(fd: i32, mut into: std.bytes.Bytes) -> Moved needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Moved = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 16384)?
+        if n == 0 { .Ended } else { .Some(n) }
+    } catch { err => moved_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+priv fn transmit(fd: i32, tx: std.bytes.Bytes, from: u64) -> Moved needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Moved = try { .Some(std.sys.Net.send_from(f, tx, from)?) } catch { err => moved_of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+priv fn moved_of(err: std.sys.IoError) -> Moved {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Ended },
+        _ => .Ended,
+    }
+}
+priv fn drop_fd(fd: i32) needs { std.sys.Net } { let f = std.os.from_raw(fd); std.sys.Net.close_quiet(move f) }
+priv fn want(mut poll: std.sys.Poller, fd: i32, token: u64, writing: bool) -> bool needs { std.sys.Poll } {
+    let t = std.sys.Token { raw: token }
+    let kind = if writing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    if (try std.sys.Poll.modify(mut poll, fd, t, kind)).is_ok() { return true }
+    (try std.sys.Poll.register(mut poll, fd, t, kind)).is_ok()
+}
+
+/// Random letters and digits that are hard to confuse when read aloud.
+priv fn secret(n: u64) -> str needs { std.sys.Random } {
+    let set = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+    let out = ""
+    for b in std.sys.Random.bytes(n) ?? [] { let i = b.to_u64()%32; out.push(set[i..i+1]) }
+    out
+}
+priv fn new_code() -> str needs {
+    std.sys.Random
+} {
+    let c = secret(8)
+    if c.len() == 8 { "${c[0..4]}-${c[4..8]}" } else { "" }
+}
+priv fn same(a: str, b: str) -> bool {
+    !a.is_empty() && std.crypto.ct_eq(std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of())
+}
+
+priv fn decoded(t: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, t)
+    out
+}
+priv fn pairs(t: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for part in t.split("&") {
+        let cut = part.find("=") ?? continue
+        let _ = out.replace(decoded(part[0..cut]), decoded(part[cut+1..part.len()]))
+    }
+    out
+}
+/// The end of the header block, or NONE while it is still arriving.
+priv fn head_end(b: [u8]) -> u64 {
+    let i: u64 = 0
+    while i+3 < b.len {
+        if b[i] == 13 && b[i+1] == 10 && b[i+2] == 13 && b[i+3] == 10 { return i }
+        i += 1
+    }
+    NONE
+}
+/// Reads one request and how many bytes it took. Zero bytes means wait for more, NONE means refuse.
+priv fn parse_request(b: std.bytes.Bytes) -> (Request, u64) {
+    let r = Request {}
+    let end = head_end(b.view_of())
+    if end == NONE { return (r, if b.len() > 16384 { NONE } else { 0 }) }
+    let head = b.to_str_range(0, end) ?? return (r, NONE)
+    let lines = head.replace("\r", "").split("\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || !first[2].starts_with("HTTP/1.") || !first[1].starts_with("/") { return (r, NONE) }
+    r.method = first[0].clone()
+    let cut = first[1].find("?") ?? NONE
+    r.path = if cut == NONE { first[1].clone() } else { first[1][0..cut].clone() }
+    if cut != NONE { r.query = pairs(first[1][cut+1..first[1].len()]) }
+    for i in 1..lines.len() {
+        let mark = lines[i].find(":") ?? return (r, NONE)
+        let name = std.text.ascii_lower_str(lines[i][0..mark].clone())
+        // Two different answers to the same question is how requests get smuggled.
+        if (name == "host" || name == "content-length") && r.heads.contains(name) { return (r, NONE) }
+        let _ = r.heads.replace(name, lines[i][mark+1..lines[i].len()].trim())
+    }
+    if r.heads.contains("transfer-encoding") { return (r, NONE) }
+    let size = if r.heads.lookup("content-length") is .Some(n) { std.num.parse_u64(n) ?? NONE } else { 0 }
+    if size > 8192 { return (r, NONE) }
+    if b.len() < end+4+size { return (r, 0) }
+    r.body = b.to_str_range(end+4, end+4+size) ?? return (r, NONE)
+    (r, end+4+size)
+}
+/// Refuses names that a hostile website could point at this machine.
+priv fn host_ok(v: Server, host: str, local: bool) -> bool {
+    let cut = std.text.rfind(host, ":") ?? return v.port == 80 && host == "localhost"
+    if num(host[cut+1..host.len()]) != v.port { return false }
+    let name = std.text.ascii_lower_str(host[0..cut].clone())
+    if local { return name == "127.0.0.1" || name == "localhost" }
+    name == v.shared || !name.contains(".") || name.ends_with(".local") || name.ends_with(".ts.net")
+}
+priv fn role_of(v: Server, r: Request, local: bool) -> u64 {
+    let want = "systole_${v.port}"
+    for part in (r.heads.lookup("cookie") ?? "").split(";") {
+        let cut = part.find("=") ?? continue
+        if part[0..cut].trim() != want { continue }
+        let token = part[cut+1..part.len()].trim()
+        for s in v.sessions { if same(s.0, token) { return if s.1 == OWNER && !local { NOBODY } else { s.1 } } }
+    }
+    NOBODY
+}
+priv fn send_head(mut c: Conn, status: str, kind: str, size: u64, more: str) {
+    // Nothing may come from anywhere but this server, and no other site may frame the page.
+    let policy = std.text.join([
+        "default-src 'none'",
+        "script-src 'self' 'wasm-unsafe-eval'",
+        "style-src 'self' 'unsafe-inline'",
+        "connect-src 'self'",
+        "img-src 'self' data:",
+        "form-action 'self'",
+        "base-uri 'none'",
+        "frame-ancestors 'none'",
+    ], "; ")
+    c.outbox.push_str("HTTP/1.1 $status\r\nContent-Type: $kind\r\nCache-Control: no-store\r\n")
+    c.outbox.push_str("X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n")
+    c.outbox.push_str("Content-Security-Policy: $policy\r\n$more")
+    if size != NONE { c.outbox.push_str("Content-Length: $size\r\n") }
+    c.outbox.push_str("\r\n")
+}
+priv fn send_text(mut c: Conn, status: str, kind: str, body: str) {
+    send_head(mut c, status, kind, body.len(), "")
+    c.outbox.push_str(body)
+}
+priv fn send_json(mut c: Conn, body: str) { send_text(mut c, "200 OK", "application/json", body) }
+priv fn send_event(mut c: Conn, name: str, body: str) { c.outbox.push_str("event: $name\ndata: $body\n\n") }
+priv fn sign_in(mut v: Server, mut c: Conn, role: u64) needs { std.sys.Random } {
+    let token = secret(40)
+    if token.len() != 40 {
+        send_text(mut c, "500 Internal Server Error", "text/plain", "No random numbers available")
+        return
+    }
+    if v.sessions.len() >= 64 { let _ = v.sessions.try_remove(0) }
+    v.sessions.push((token.clone(), role))
+    // Redirecting also takes the key out of the address bar.
+    send_head(
+        mut c,
+        "303 See Other",
+        "text/plain",
+        0,
+        "Set-Cookie: systole_${v.port}=$token; HttpOnly; SameSite=Strict; Path=/\r\nLocation: /\r\n",
+    )
+}
+priv fn pair_page(mut c: Conn, why: str) {
+    send_text(
+        mut c,
+        if why.is_empty() { "200 OK" } else { "403 Forbidden" },
+        "text/html; charset=utf-8",
+        WEB_PAIR.replace("{{why}}", why),
+    )
+}
+priv fn asset(mut c: Conn, kind: str, packed: str) {
+    let body = std.enc.base64_decode_vec(std.bytes.of_str(packed).view_of(), .Standard) ?? []
+    send_head(mut c, "200 OK", kind, body.len(), "Content-Encoding: gzip\r\n")
+    c.outbox.push_bytes(body.view_of())
+}
+priv fn vitals_event(v: Server) -> str {
+    let f = v.frames[v.frames.len()-1]
+    let level: u64 = 0
+    for x in v.s.found { level = std.num.max(level, x.level) }
+    std.json.encode(Beat { t: v.a.last, first: first_time(v.a), level, ms: v.s.ms, hours: v.a.keep/60, frame: bare(f) })
+}
+
+priv fn answer(mut v: Server, mut c: Conn, r: Request) needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random, std.os.Libc, Native,
+} {
+    if !host_ok(v, r.heads.lookup("host") ?? "", c.local) {
+        send_text(mut c, "421 Misdirected Request", "text/plain", "Open systole by the address it printed")
+        return
+    }
+    if r.method != "GET" && r.method != "POST" {
+        send_text(mut c, "405 Method Not Allowed", "text/plain", "Not allowed")
+        return
+    }
+    if r.method == "GET" {
+        // The page's own files say nothing about this machine.
+        match r.path {
+            "/app.js" => { asset(mut c, "text/javascript", WEB_JS); return },
+            "/style.css" => { asset(mut c, "text/css", WEB_CSS); return },
+            "/systole.wasm" => { asset(mut c, "application/wasm", WEB_WASM); return },
+            "/icon.svg" => { asset(mut c, "image/svg+xml", WEB_ICON); return },
+            _ => (),
+        }
+    }
+    let role = role_of(v, r, c.local)
+    if r.method == "POST" {
+        let origin = r.heads.lookup("origin") ?? ""
+        if !origin.is_empty() && origin != "http://${r.heads.lookup("host") ?? ""}" {
+            send_text(mut c, "403 Forbidden", "text/plain", "Wrong origin")
+            return
+        }
+        if r.path == "/pair" { admit(mut v, mut c, r); return }
+        // Browsers will not add this header across sites without asking first, and nothing here says yes.
+        if r.path != "/act" || !r.heads.contains("x-systole") {
+            send_text(mut c, "404 Not Found", "text/plain", "Not found")
+            return
+        }
+        if role < OPERATOR {
+            send_text(
+                mut c,
+                "403 Forbidden",
+                "application/json",
+                std.json.encode(Answer { ok: false, said: "This device can only look" }),
+            )
+            return
+        }
+        let o = std.json.decode<Order>(r.body) ?? {
+            send_text(mut c, "400 Bad Request", "text/plain", "Bad request")
+            return
+        }
+        let done = obey(mut v, o)
+        std.sys.Stdio.eprintln("  ${terminal.sanitize(done.said)}")
+        send_json(mut c, std.json.encode(done))
+        return
+    }
+    if r.path == "/" {
+        if r.query.lookup("key") is .Some(k) {
+            let once = same(v.door, k)
+            if c.local && (once || same(v.key, k)) {
+                if once { v.door = "" }
+                sign_in(mut v, mut c, OWNER)
+                return
+            }
+        }
+        if role == NOBODY { pair_page(mut c, ""); return }
+        send_text(mut c, "200 OK", "text/html; charset=utf-8", WEB_HTML)
+        return
+    }
+    if role == NOBODY { send_text(mut c, "401 Unauthorized", "text/plain", "Not signed in"); return }
+    match r.path {
+        "/live" => {
+            send_head(mut c, "200 OK", "text/event-stream", NONE, "")
+            c.live = true
+            send_event(mut c, "hello", std.json.encode(Hello {
+                host: v.s.host.clone(),
+                os: v.s.os.clone(),
+                chip: v.s.chip.clone(),
+                control: role >= OPERATOR,
+                owner: role == OWNER,
+                ms: v.s.ms,
+                theme: std.num.min(v.s.theme, builtin().len()-1),
+            }))
+            send_event(mut c, "beat", vitals_event(v))
+        },
+        "/scene" => {
+            let done = scene(mut v, r.query, role >= OPERATOR)
+            send_json(mut c, std.json.encode(done))
+        },
+        "/history" => {
+            let to = num(r.query.lookup("to") ?? "")
+            let from = num(r.query.lookup("from") ?? "")
+            if to <= from || to-from > 1000000000 {
+                send_text(mut c, "400 Bad Request", "text/plain", "Bad range")
+                return
+            }
+            let rows = series(v.a, from, to, std.num.clamp(num(r.query.lookup("points") ?? "600"), 10, 2000))
+            send_head(mut c, "200 OK", "application/octet-stream", rows.len()*4, "")
+            for x in rows { c.outbox.push_u32_le(x.to_bits()) }
+        },
+        "/range" => {
+            let to = num(r.query.lookup("to") ?? "")
+            let from = num(r.query.lookup("from") ?? "")
+            if to <= from || to-from > 1000000000 {
+                send_text(mut c, "400 Bad Request", "text/plain", "Bad range")
+                return
+            }
+            let done = attribute(v.a, from, to)
+            done.apps.truncate(std.num.min(30, done.apps.len()))
+            send_json(mut c, std.json.encode(done))
+        },
+        _ => send_text(mut c, "404 Not Found", "text/plain", "Not found"),
+    }
+}
+priv fn admit(mut v: Server, mut c: Conn, r: Request) needs { std.sys.Stdio, std.sys.Random } {
+    if v.code.is_empty() {
+        pair_page(mut c, "This computer is not sharing. Open the address with a key that systole printed.")
+        return
+    }
+    let now = std.perf.now_ns()
+    if now < v.locked {
+        pair_page(mut c, "Too many wrong codes. Wait half a minute and use the new code.")
+        return
+    }
+    let given = std.text.ascii_upper_str((pairs(r.body).lookup("code") ?? "").replace(" ", "").replace("-", ""))
+    if same(v.code.replace("-", ""), given) {
+        v.code = new_code()
+        v.misses = 0
+        sign_in(mut v, mut c, if v.control { OPERATOR } else { VIEWER })
+        std.sys.Stdio.eprintln("  Paired a device, ${if v.control { "with control" } else { "view only" }}. The next one needs the code ${v.code}")
+        return
+    }
+    v.misses += 1
+    if v.misses >= 5 {
+        v.misses = 0
+        v.locked = now+30000000000
+        v.code = new_code()
+        std.sys.Stdio.eprintln("  Five wrong pairing codes. The new code is ${v.code}, and works in 30 seconds")
+    }
+    pair_page(mut c, "That code is not right. Codes work once, so check the terminal for the current one.")
+}
+
+/// Sends what is waiting. False once the connection is finished.
+priv fn drain(mut poll: std.sys.Poller, fd: i32, mut c: Conn) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let at: u64 = 0
+    while at < c.outbox.len() {
+        match transmit(fd, c.outbox, at) { .Some(n) => at += n, .Blocked => break, .Ended => return false }
+    }
+    c.outbox.consume(at)
+    if c.outbox.is_empty() && c.closing { return false }
+    want(mut poll, fd, fd.to_u64()+1, !c.outbox.is_empty())
+}
+priv fn hang_up(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    drop_fd(fd)
+}
+priv fn welcome(mut v: Server, mut poll: std.sys.Poller, listener: i32, local: bool) needs {
+    std.sys.Poll, std.sys.Net,
+} {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch { std.sys.IoError { .. } =>
+            .None
+        }
+        let _ = std.os.into_raw(move l)
+        match next {
+            .None => return,
+            .Some(client) => {
+                let fd = std.os.into_raw(move client)
+                if v.conns.len() >= MOST || !want(mut poll, fd, fd.to_u64()+1, false) { drop_fd(fd); continue }
+                v.conns.insert(fd, Conn {
+                    inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), local,
+                    seen: std.perf.now_ns(),
+                })
+            },
+        }
+    }
+}
+priv fn attend(mut v: Server, mut poll: std.sys.Poller, fd: i32, writable: bool, dead: bool) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random, std.os.Libc,
+    Native,
+} {
+    let .Some(c) = v.conns.remove(fd) else { return }
+    if dead { hang_up(mut poll, fd); return }
+    c.seen = std.perf.now_ns()
+    let open = true
+    if !writable {
+        match receive(fd, mut c.inbox) { .Some(_) => (), .Blocked => (), .Ended => open = false }
+        while open && !c.closing && !c.live {
+            let (r, used) = parse_request(c.inbox)
+            if used == 0 { break }
+            if used == NONE {
+                send_text(mut c, "400 Bad Request", "text/plain", "Bad request")
+                c.closing = true
+                break
+            }
+            c.inbox.consume(used)
+            answer(mut v, mut c, r)
+            if (r.heads.lookup("connection") ?? "") == "close" && !c.live { c.closing = true }
+        }
+        // A live page has nothing more to say on this connection.
+        if c.live { c.inbox.clear() }
+    }
+    if open { open = drain(mut poll, fd, mut c) }
+    if open { v.conns.insert(fd, move c) } else { hang_up(mut poll, fd) }
+}
+/// Takes a sample, files it, and sends it to every open page.
+priv fn pulse(mut v: Server, mut poll: std.sys.Poller) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, Native,
+} {
+    let f = observe(mut v.w, if v.frames.is_empty() { Frame {} } else { v.frames[v.frames.len()-1].clone() })
+    learn(mut v.s, f)
+    f.vitals = vitals(f)
+    let at = file_sample(mut v.a, v.s, f, (std.sys.Clock.wall().ns/1000000).to_u64())
+    if v.stamps.len() >= 480 { let _ = v.stamps.try_remove(0) }
+    v.stamps.push(at)
+    retain(mut v.frames, move f, 480)
+    let n = v.frames.len()-1
+    if sub(v.frames[n].time_ns, v.s.found_at) >= 1000000000 {
+        v.s.found = diagnose(v.frames, n)
+        v.s.found_at = v.frames[n].time_ns
+    }
+    let now = std.perf.now_ns()
+    let text = ""
+    for fd in v.conns.keys() {
+        let .Some(c) = v.conns.remove(fd) else { continue }
+        // Browsers keep idle connections open. Slow readers skip samples instead of piling them up.
+        if !c.live {
+            if now > c.seen+90000000000 { hang_up(mut poll, fd) } else { v.conns.insert(fd, move c) }
+            continue
+        }
+        if c.outbox.len() < 131072 {
+            if text.is_empty() { text = vitals_event(v) }
+            send_event(mut c, "beat", text)
+        }
+        if drain(mut poll, fd, mut c) { v.conns.insert(fd, move c) } else { hang_up(mut poll, fd) }
+    }
+}
+
+/// The address of this machine on its home network, or on Tailscale.
+priv fn own_address(tail: bool) -> str needs { std.sys.Net, std.sys.Fs } {
+    let all = std.sys.Net.local_addrs() ?? []
+    // The route table says which network the default gateway is on, so container bridges are not mistaken for it.
+    let gate = ""
+    for line in read("/proc/net/route").lines() {
+        let w = words(line.replace("\t", " "))
+        if w.len() > 7 && w[1] == "00000000" { gate = w[0].clone(); break }
+    }
+    if !tail {
+        for line in read("/proc/net/route").lines() {
+            let w = words(line.replace("\t", " "))
+            if w.len() < 8 || w[0] != gate || w[1] == "00000000" { continue }
+            for a in all {
+                let o = a.octets()
+                let bits = o[0].to_u64()+o[1].to_u64()*256+o[2].to_u64()*65536+o[3].to_u64()*16777216
+                let mask = std.num.parse_u64_radix(w[7], 16) ?? 0
+                if mask != 0 && bits & mask == (std.num.parse_u64_radix(w[1], 16) ?? 0) { return a.text() }
+            }
+        }
+    }
+    for a in all {
+        let o = a.octets()
+        if tail && o[0] == 100 && o[1] >= 64 && o[1] < 128 { return a.text() }
+        if !tail && (o[0] == 192 && o[1] == 168 || o[0] == 10) { return a.text() }
+    }
+    ""
+}
+/// A raw listening descriptor, or -1 when the address is taken.
+priv fn listen_on(ip: str, port: u64) -> i32 needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.parse_ip(ip, port.to_u16()) ?? return -1
+    let l = std.sys.Net.listen(addr, std.sys.ListenOptions {}) ?? return -1
+    let ok = (try std.sys.Net.set_nonblocking(l, true)).is_ok()
+    let fd = std.os.into_raw(move l)
+    if !ok { drop_fd(fd); return -1 }
+    fd
+}
+priv fn show_page(url: str) needs { std.sys.Process } {
+    let c = std.sys.command(match std.os.target_os() { 1u8 => "open", 2u8 => "rundll32", _ => "xdg-open" })
+    if std.os.target_os() == 2u8 { std.sys.arg(mut c, "url.dll,FileProtocolHandler") }
+    std.sys.arg(mut c, url)
+    let child = std.sys.spawn_io(
+        c,
+        std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+            detached: true,
+        },
+    ) ?? return
+    match move child.detach() { .Ok(_) => (), .Err(std.sys.IoDetachError { child: held, .. }) => held.abort() }
+}
+
+priv fn serve(a: Args, pen: Pen, json: bool) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll,
+    std.sys.Random, std.os.Libc, Native,
+} {
+    let kind = flag_text(a, "share")
+    let port = flag_num(a, "port", 12080)
+    let near: i32 = -1
+    // Without a chosen port, a second copy moves up to the next free one.
+    for step in 0u64..(if has(a, "port") { 1 } else { 10 }) {
+        near = listen_on("127.0.0.1", port+step)
+        if near >= 0 { port += step; break }
+    }
+    if near < 0 { return complain("Port $port is already in use. Choose another with --port") }
+    let s = State {}
+    let hours: u64 = 6
+    let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+    if !home.is_empty() {
+        let mine = State {}
+        preset(mut mine, read("$home/.systole.conf"))
+        s.theme = mine.theme
+    }
+    let path = if home.is_empty() { "" } else { "$home/.systole-web.conf" }
+    for line in read(path).lines() {
+        if line.starts_with("interval=") && speeds().contains(num(line[9..line.len()])) {
+            s.ms = num(line[9..line.len()])
+        }
+        if line.starts_with("hours=") && spans().contains(num(line[6..line.len()])) {
+            hours = num(line[6..line.len()])
+        }
+    }
+    // What was asked for on the command line wins over what was saved.
+    s.ms = flag_num(a, "interval", s.ms)
+    hours = flag_num(a, "hours", hours)
+    let v = Server {
+        a: Archive { keep: hours*60 }, s: move s, w: watch(), port, path: move path,
+        control: has(a, "control"), key: secret(32), door: secret(32),
+    }
+    if v.key.len() != 32 || v.door.len() != 32 {
+        drop_fd(near)
+        return complain("The system has no random numbers to make a key from")
+    }
+    if std.os.target_os() == 0u8 { introduce(mut v.s) }
+    if v.s.host.is_empty() { v.s.host = std.sys.Env.hostname() ?? "this computer" }
+    let far: i32 = -1
+    if !kind.is_empty() {
+        v.shared = own_address(kind == "tailscale")
+        if v.shared.is_empty() {
+            drop_fd(near)
+            return complain(if kind == "tailscale" {
+                "Tailscale is not running on this machine"
+            } else {
+                "This machine has no address on a local network"
+            })
+        }
+        far = listen_on(v.shared, port)
+        if far < 0 {
+            drop_fd(near)
+            return complain("Port $port is already in use on ${v.shared}. Choose another with --port")
+        }
+        v.code = new_code()
+    }
+    let queue: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch { std.sys.IoError { .. } =>
+        .None
+    }
+    let .Some(poll) = queue else { return complain("The system would not wait for connections") }
+    if !want(mut poll, near, NEAR, false) || (far >= 0 && !want(mut poll, far, FAR, false)) {
+        return complain("The system would not wait for connections")
+    }
+
+    let url = "http://127.0.0.1:$port/?key=${v.key}"
+    let text = "\n  ${strong(pen, "Systole is running in your browser")}\n\n  ${tint(pen, url, shades(0).cpu)}\n  ${quiet(pen, "This computer, full control. Anyone with that key has it too, so do not share the link.")}\n"
+    if far >= 0 {
+        text.push("\n  ${tint(pen, "http://${v.shared}:$port", shades(0).net)}\n  ${quiet(pen, "Other devices, ${if v.control { "able to end and pause things" } else { "view only" }}. They see process names, commands and logs.")}\n\n  Pairing code  ${strong(pen, v.code)}\n  ${quiet(pen, "Works once. The next code appears here.")}\n")
+        if kind != "tailscale" {
+            text.push("  ${quiet(pen, "This connection is not encrypted. On a network you do not trust, use --share tailscale.")}\n")
+        }
+    }
+    text.push("\n  ${quiet(pen, "Ctrl-C stops it.")}\n")
+    if json {
+        std.sys.Stdio.write_out("{\"url\":\"$url\",\"shared\":\"${if far >= 0 { "http://${v.shared}:$port" } else { "" }}\",\"code\":\"${v.code}\"}\n") ?? ()
+    } else {
+        std.sys.Stdio.eprintln(text)
+    }
+    if !has(a, "no-open") && !json { show_page("http://127.0.0.1:$port/?key=${v.door}") } else { v.door = "" }
+
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let due: u64 = 0
+    let faults: u64 = 0
+    loop {
+        let now = std.perf.now_ns()
+        if now >= due {
+            let first = v.frames.is_empty()
+            pulse(mut v, mut poll)
+            // Keep to the beat, but never try to catch up on samples missed while the machine slept.
+            due = if first { now+100000000 } else { std.num.max(due+v.s.ms*1000000, std.perf.now_ns()) }
+        }
+        ready.clear()
+        if (try std.sys.Poll.wait(mut poll, mut ready, .Some(sub(due, std.perf.now_ns())))).is_err() {
+            // A signal can interrupt one wait. A queue that keeps failing is broken.
+            faults += 1
+            if faults > 1000 { return complain("Waiting for connections keeps failing") }
+            continue
+        }
+        faults = 0
+        for i in 0..ready.len() {
+            let e = ready[i]
+            let id = e.token.raw
+            if id == NEAR { welcome(mut v, mut poll, near, true) }
+            else if id == FAR { welcome(mut v, mut poll, far, false) }
+            else { attend(mut v, mut poll, (id-1).to_i32(), e.writable, e.error || (e.hangup && !e.readable)) }
+        }
+    }
+}

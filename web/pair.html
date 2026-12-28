@@ -1,20 +1,34 @@
 <!doctype html>
 <html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Pair with Systole</title>
-<link rel="icon" href="/icon.svg">
-<link rel="stylesheet" href="/style.css">
-</head>
-<body class="pair">
-<form method="post" action="/pair">
-  <a class="logo" href="/"><svg viewBox="0 0 20 24" aria-hidden="true"><path d="M10 1C14 8 18 11 18 16a8 7.5 0 0 1-16 0C2 11 6 8 10 1Z"/></svg>systole</a>
-  <label for="code">Pairing code</label>
-  <input id="code" name="code" placeholder="ABCD-2345" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="12" required autofocus>
-  <button>Pair this device</button>
-  <p>The code is in the terminal where <b>systole serve</b> is running.</p>
-  <p class="why" role="alert">{{why}}</p>
-</form>
-</body>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Pair with Systole</title>
+    <link rel="icon" href="/icon.svg" />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body class="pair">
+    <form method="post" action="/pair">
+      <a class="logo" href="/"
+        ><svg viewBox="0 0 20 24" aria-hidden="true">
+          <path d="M10 1C14 8 18 11 18 16a8 7.5 0 0 1-16 0C2 11 6 8 10 1Z" /></svg
+        >systole</a
+      >
+      <label for="code">Pairing code</label>
+      <input
+        id="code"
+        name="code"
+        placeholder="ABCD-2345"
+        autocomplete="off"
+        autocapitalize="characters"
+        spellcheck="false"
+        maxlength="12"
+        required
+        autofocus
+      />
+      <button>Pair this device</button>
+      <p>The code is in the terminal where <b>systole serve</b> is running.</p>
+      <p class="why" role="alert">{{why}}</p>
+    </form>
+  </body>
 </html>

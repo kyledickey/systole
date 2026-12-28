@@ -1,0 +1,251 @@
+namespace systole
+
+/// `level` is 1 for worth knowing, 2 for a likely cause of slowness, 3 for act now.
+@derive(std.Json)
+pub struct Finding {
+    pub level: u64
+    pub area: str
+    pub title: str
+    pub detail: str
+    pub advice: str = ""
+    pub pid: u64 = 0
+}
+
+priv fn average(frames: Vec<Frame>, from: u64, to: u64, read: Frame -> u64) -> u64 {
+    let sum: u64 = 0
+    for i in from..=to { sum += read(frames[i]) }
+    sum/(to-from+1)
+}
+priv fn pressure_of(f: Frame, k: u64) -> u64 { if k < f.pressure.len() { f.pressure[k] } else { 0 } }
+priv fn percent(v10: u64) -> str { "${(v10+5)/10}%" }
+
+/// Explains what is holding the machine back around frame `at`, worst first.
+priv fn diagnose(frames: Vec<Frame>, at: u64) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    if at >= frames.len() { return out }
+    let f = frames[at]
+    // Judge about five seconds, so one busy sample is not a verdict. The first frame has no rates.
+    let from = at
+    while from > 0 && sub(f.time_ns, frames[from-1].time_ns) <= 5000000000 && frames[from-1].elapsed_ns > 0 {
+        from -= 1
+    }
+    let cores = std.num.max(1, f.cores)
+    let cpu = average(frames, from, at, { x => metric(x, 0) })
+    let steady: Map<u64, u64> = Map.new()
+    for i in from..=at {
+        for t in frames[i].tasks {
+            if t.cpu10 > 0 { let _ = steady.insert(t.pid, (steady.lookup(t.pid) ?? 0)+t.cpu10) }
+        }
+    }
+    let busy: Vec<(u64, u64)> = []
+    for i in 0..f.tasks.len() {
+        if steady.lookup(f.tasks[i].pid) is .Some(v) {
+            if v/(at-from+1) >= 100 { busy.push((i, v/(at-from+1))) }
+        }
+    }
+    busy.sort_by { a, b => b.1.cmp(a.1) }
+    if cpu >= 850 {
+        let who: Vec<str> = []
+        for b in busy { if who.len() < 3 { who.push("${f.tasks[b.0].name} ${percent(b.1/cores)}") } }
+        out.push(Finding {
+            level: if cpu >= 950 { 3 } else { 2 },
+            area: "cpu",
+            title: "The processor is full",
+            detail: "${percent(cpu)} busy. Biggest users: ${std.text.join(who, ", ")} of the whole machine.",
+            advice: "End or lower the priority of the biggest user, or wait for it to finish.",
+            pid: if busy.is_empty() { 0 } else { f.tasks[busy[0].0].pid },
+        })
+    }
+    // One note for all copies of a program, however many of them are running.
+    let single: Map<str, u64> = Map.new()
+    for b in busy {
+        if b.1 >= 950 && b.1 < 1100 {
+            let n = f.tasks[b.0].name.clone()
+            let seen = single.lookup(n) ?? 0
+            let _ = single.replace(n, seen+1)
+        }
+    }
+    for b in busy {
+        let t = f.tasks[b.0]
+        if b.1 < 700 || t.pid == f.monitor_pid || t.pid == 0 { continue }
+        let spent = t.ticks/std.num.max(1, f.hz)
+        let alive = sub(f.uptime, t.start/std.num.max(1, f.hz))
+        // Only a process that has burned most of a core for hours counts as stuck. A build or a game does not.
+        if f.uptime > 0 && alive >= 7200 && spent*100/alive >= 60 {
+            out.push(Finding {
+                level: 2,
+                area: "cpu",
+                title: "${t.name} looks stuck",
+                detail: "Using ${percent(b.1)} of a core now, and has averaged ${spent*100/alive}% since it started ${age(alive)} ago.",
+                advice: "If you do not expect that, restart it.",
+                pid: t.pid,
+            })
+        } else if cpu < 850 && b.1 >= 950 && b.1 < 1100 {
+            let copies = single.remove(t.name.clone()) ?? 0
+            if copies == 0 { continue }
+            out.push(Finding {
+                level: 1,
+                area: "cpu",
+                title: if copies == 1 {
+                    "${t.name} is limited by one core"
+                } else {
+                    "$copies ${t.name} processes are each limited by one core"
+                },
+                detail: "${if copies == 1 { "It is" } else { "The busiest is" }} using ${percent(b.1)} of one core while the whole processor is ${percent(cpu)} busy, so more cores would not speed ${if copies == 1 { "it" } else { "them" }} up.",
+                pid: t.pid,
+            })
+        }
+    }
+    let free = rate(f.available, f.total, 1000)
+    let stall = pressure_of(f, 1)
+    let swapped = sub(f.swap, f.swap_free)
+    if f.total > 0 && (free < 80 || stall >= 100) {
+        let big: u64 = 0
+        for i in 0..f.tasks.len() { if f.tasks[i].rss > f.tasks[big].rss { big = i } }
+        let top = if f.tasks.is_empty() {
+            ""
+        } else {
+            " Largest: ${f.tasks[big].name} with ${units(f.tasks[big].rss)}."
+        }
+        out.push(Finding {
+            level: if free < 40 || stall >= 200 { 3 } else { 2 },
+            area: "memory",
+            title: "Memory is running out",
+            detail: "${units(f.available)} of ${units(f.total)} left, ${units(swapped)} swapped out. Work stalled on memory ${percent(stall)} of the last ten seconds.$top",
+            advice: "Close the largest program before the system starts ending programs itself.",
+            pid: if f.tasks.is_empty() { 0 } else { f.tasks[big].pid },
+        })
+    }
+    // Growth needs a longer look than the rest.
+    let first = std.num.min(at, 1)
+    if at > first && sub(f.time_ns, frames[first].time_ns) >= 60000000000 {
+        let was: Map<u64, u64> = Map.new()
+        for i in 0..frames[first].tasks.len() { was.insert(frames[first].tasks[i].pid, i) }
+        for t in f.tasks {
+            let .Some(i) = was.lookup(t.pid) else { continue }
+            let old = frames[first].tasks[i]
+            if old.start != t.start || t.rss < old.rss+536870912 || t.rss < old.rss*5/4 { continue }
+            let secs = sub(f.time_ns, frames[first].time_ns)/1000000000
+            out.push(Finding {
+                level: 1,
+                area: "memory",
+                title: "${t.name} is growing",
+                detail: "It gained ${units(t.rss-old.rss)} in ${age(secs)} and now holds ${units(t.rss)}.",
+                advice: "Normal while loading. A leak if it never levels off.",
+                pid: t.pid,
+            })
+        }
+    }
+    for d in f.disks {
+        if layered(d.name) { continue }
+        let level: u64 = 0
+        for i in from..=at { for o in frames[i].disks { if o.name == d.name { level += o.busy10 } } }
+        level /= at-from+1
+        if level >= 850 {
+            out.push(Finding {
+                level: 2,
+                area: "disk",
+                title: "${d.name} is saturated",
+                detail: "Busy ${percent(level)} of the time, reading ${units(d.first)}/s and writing ${units(d.second)}/s.",
+                advice: "Programs that need this disk will wait for each other.",
+            })
+        }
+    }
+    let waiting: Vec<str> = []
+    for t in f.tasks {
+        if t.state != "D" || from == at { continue }
+        let held = for i in from..=at {
+            let same = for o in frames[i].tasks {
+                if o.pid == t.pid && o.state == "D" { break true }
+            } else {
+                false
+            }
+            if !same { break false }
+        } else { true }
+        if held { waiting.push(t.name.clone()) }
+    }
+    if !waiting.is_empty() {
+        out.push(Finding {
+            level: 2,
+            area: "disk",
+            title: if waiting.len() == 1 {
+                "${waiting[0]} cannot continue"
+            } else {
+                "${waiting.len()} processes cannot continue"
+            },
+            detail: "Stuck inside the kernel the whole time, usually on storage or a network drive: ${std.text.join(waiting.slice(0, std.num.min(5, waiting.len())), ", ")}.",
+            advice: "Check the disk or network mount they use. They cannot be ended until it answers.",
+        })
+    }
+    for m in f.mounts {
+        let used = rate(m.used, m.total, 1000)
+        if used >= 920 {
+            out.push(Finding {
+                level: if used >= 970 { 3 } else { 1 },
+                area: "disk",
+                title: "${m.path} is nearly full",
+                detail: "${percent(used)} used, ${units(sub(m.total, m.used))} left.",
+                advice: "Free some space. Many programs fail badly on a full disk.",
+            })
+        }
+    }
+    for i in 0..f.gpus.len() {
+        let g = f.gpus[i]
+        let level = average(frames, from, at, { x => if i < x.gpus.len() { x.gpus[i].busy10 } else { 0 } })
+        if level >= 950 {
+            out.push(Finding {
+                level: 1,
+                area: "gpu",
+                title: "${g.name} is fully busy",
+                detail: "${percent(level)} busy at ${g.watts10/10} W. Expected in a game or a render, and it limits frame rate.",
+            })
+        }
+        if g.total >= 4294967296 && rate(g.used, g.total, 1000) >= 950 {
+            out.push(Finding {
+                level: 2,
+                area: "gpu",
+                title: "Video memory is full",
+                detail: "${units(g.used)} of ${units(g.total)} on ${g.name}.",
+                advice: "Close a program that uses the GPU, or lower texture quality.",
+                pid: if g.clients.is_empty() { 0 } else { g.clients[0].pid },
+            })
+        }
+        if g.temp10 >= 880 {
+            out.push(Finding {
+                level: 2,
+                area: "gpu",
+                title: "${g.name} is hot",
+                detail: "${g.temp10/10}°C. It slows itself down near its limit.",
+                advice: "Check the fans and airflow.",
+            })
+        }
+    }
+    if f.cpu_temp10 >= 930 {
+        out.push(Finding {
+            level: 2,
+            area: "cpu",
+            title: "The processor is hot",
+            detail: "${f.cpu_temp10/10}°C. It slows itself down near its limit.",
+            advice: "Check the cooler and airflow.",
+        })
+    }
+    let dead: u64 = 0
+    for t in f.tasks { if t.state == "Z" { dead += 1 } }
+    if dead >= 20 {
+        out.push(Finding {
+            level: 1,
+            area: "cpu",
+            title: "$dead finished processes were never collected",
+            detail: "They use no memory or processor time, but point to a bug in the program that started them.",
+        })
+    }
+    out.sort_by { a, b => b.level.cmp(a.level) }
+    out
+}
+/// One line for when nothing is wrong, and as context when something is.
+priv fn condition(f: Frame) -> str {
+    let out = "CPU ${percent(metric(f, 0))}, memory ${percent(metric(f, 1))}"
+    if !f.gpus.is_empty() { out.push(", GPU ${percent(metric(f, 2))}") }
+    out.push(", disk ${units(metric(f, 3))}/s, network ${units(metric(f, 4))}/s")
+    out
+}

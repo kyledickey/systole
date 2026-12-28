@@ -1,0 +1,328 @@
+namespace systole
+
+/// Undoes systemd's \x2d style escapes.
+priv fn unescape(t: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        if i+3 < t.len() && t.byte(i) == '\\' && t.byte(i+1) == 'x' {
+            let v = std.num.parse_u64_radix(t[i+2..i+4], 16) ?? 256
+            if v < 256 {
+                out.push_byte(v.to_u8())
+                i += 4
+                continue
+            }
+        }
+        out.push_byte(t.byte(i))
+        i += 1
+    }
+    out.to_str() ?? t.clone()
+}
+priv fn digits(t: str) -> bool {
+    for i in 0..t.len() { if t.byte(i) < '0' || t.byte(i) > '9' { return false } }
+    !t.is_empty()
+}
+/// Desktops launch apps in groups such as `app-Hyprland-dev.zed.Zed-9d52ad7b`. Keep the part people know.
+priv fn friendly(raw: str) -> str {
+    let name = unescape(raw)
+    if name.starts_with("app-") {
+        name = name[4..name.len()].clone()
+        for desktop in ["Hyprland-", "gnome-", "niri-", "sway-", "KDE-", "flatpak-"] {
+            if name.starts_with(desktop) { name = name[desktop.len()..name.len()].clone() }
+        }
+        name = name.replace("@autostart", "").replace("-surface-transient", "")
+        if name.starts_with("dbus-:") {
+            let from = name.find_from("-", 6) ?? 5
+            name = name[from+1..name.len()].clone()
+            let end = name.find("@") ?? name.len()
+            name = name[0..end].clone()
+        }
+    }
+    let at = std.text.rfind(name, "-") ?? 0
+    if at > 0 {
+        let tail = name[at+1..name.len()].clone()
+        let hash = tail.len() == 8 && (std.num.parse_u64_radix(tail, 16) ?? NONE) != NONE
+        if digits(tail) || hash { name = name[0..at].clone() }
+    }
+    // Reverse domain names such as dev.zed.Zed.
+    if raw.starts_with("app-") && name.split(".").len() >= 3 {
+        name = name[(std.text.rfind(name, ".") ?? 0)+1..name.len()].clone()
+    }
+    name
+}
+/// Turns a control group into something a person would call it.
+priv fn describe(path: str) -> Option<Unit> {
+    let cut = std.text.rfind(path, "/") ?? return .None
+    let leaf = path[cut+1..path.len()].clone()
+    let user = path.contains("/user@")
+    if leaf.ends_with(".scope") {
+        let base = leaf[0..leaf.len()-6].clone()
+        for tool in ["docker-", "libpod-", "cri-containerd-", "crio-"] {
+            if base.starts_with(tool) {
+                let id = base[tool.len()..base.len()].clone()
+                return .Some(Unit {
+                    id: "container:$id",
+                    name: id[0..std.num.min(12, id.len())].clone(),
+                    kind: "container",
+                    path: path.clone(),
+                })
+            }
+        }
+        if base == "init" { return .None }
+        let name = friendly(base)
+        return .Some(Unit {
+            id: "${if user { "user" } else { "system" }}:$leaf",
+            name,
+            kind: if user { "app" } else { "session" },
+            path: path.clone(),
+        })
+    }
+    if leaf.ends_with(".service") {
+        if leaf.starts_with("user@") { return .None }
+        let name = friendly(leaf[0..leaf.len()-8].clone())
+        return .Some(Unit {
+            id: "${if user { "user" } else { "system" }}:$leaf",
+            name,
+            kind: if user { "user service" } else { "service" },
+            path: path.clone(),
+        })
+    }
+    .None
+}
+priv fn walk(dir: str, depth: u64, mut out: Vec<Unit>) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list("/sys/fs/cgroup$dir") ?? [] {
+        if e.kind != .Dir { continue }
+        let path = "$dir/${e.name}"
+        if describe(path) is .Some(u) { out.push(move u); continue }
+        if depth < 8 && (e.name.ends_with(".slice") || e.name.starts_with("user@")) {
+            walk(path, depth+1, mut out)
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct DockerEntry {
+    @std.Json(rename: "Id") priv id: str = ""
+    @std.Json(rename: "Names") priv names: Vec<str> = []
+    @std.Json(rename: "Image") priv image: str = ""
+    @std.Json(rename: "State") priv state: str = ""
+    @std.Json(rename: "Status") priv status: str = ""
+}
+priv fn docker_path() -> str needs { std.sys.Fs, std.sys.Env } {
+    let run = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    for p in [
+        "/var/run/docker.sock", "/run/podman/podman.sock", "$run/docker.sock",
+        "$run/podman/podman.sock",
+    ] {
+        if std.sys.Fs.exists(p) ?? false { return p.clone() }
+    }
+    ""
+}
+/// One request to the container engine, given up on after `ms` so a stuck engine cannot freeze the monitor.
+priv fn docker(path: str, verb: str, target: str, ms: u64) -> Option<std.bytes.Bytes> needs { std.os.Libc } {
+    if path.is_empty() { return .None }
+    // Windows has no poll, and no containers to show yet.
+    if std.os.target_os() != 2u8 { return ask_engine(path, verb, target, ms) }
+    .None
+}
+priv fn ask_engine(path: str, verb: str, target: str, ms: u64) -> Option<std.bytes.Bytes> needs {
+    std.os.Libc
+} {
+    let fd = std.os.unix_connect_nonblocking(path) ?? return .None
+    defer { std.os.close_quiet(move fd) }
+    if (try std.os.send_all(fd, std.bytes.of_str("$verb $target HTTP/1.0\r\nHost: docker\r\nContent-Length: 0\r\n\r\n").view_of())).is_err() {
+        return .None
+    }
+    let raw = std.bytes.Bytes.new()
+    let part = Vec.filled<u8>(65536, 0)
+    let due = std.perf.now_ns()+ms*1000000
+    loop {
+        let left = sub(due, std.perf.now_ns())/1000000
+        if left == 0 || raw.len() > 8388608 { return .None }
+        let wait = std.os.poll_batch(std.os.Fd.borrow(fd).raw_fd(), 1)
+        if (std.os.Libc.poll(mut wait, std.ffi.CNfds.from_u64(1), left.to_i32()) ?? 0) <= 0 { return .None }
+        let n = std.os.recv(fd, mut part.items.slice_mut(0, 65536)) ?? return .None
+        if n == 0 { break }
+        raw.push_bytes(part.view_of()[0..n])
+    }
+    let b = raw.view_of()
+    if b.len < 12 || b[9] != '2' { return .None }
+    for i in 0..sub(b.len, 3) {
+        if b[i] == 13 && b[i+1] == 10 && b[i+2] == 13 && b[i+3] == 10 {
+            let body = std.bytes.Bytes.new()
+            body.push_bytes(b[i+4..b.len])
+            return .Some(move body)
+        }
+    }
+    .None
+}
+/// Names, images and states for every container, stopped ones included.
+priv fn containers(mut w: Watch) -> bool needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    if w.engine.is_empty() { w.engine = docker_path() }
+    let body = docker(w.engine, "GET", "/containers/json?all=1", 400) ?? return false
+    w.containers = std.json.decode_bytes<Vec<DockerEntry>>(body.view_of()) ?? return false
+    true
+}
+
+priv fn measure_unit(mut u: Unit, physical: Vec<str>) needs { std.sys.Fs } {
+    let root = "/sys/fs/cgroup${u.path}"
+    for line in read("$root/cpu.stat").lines() {
+        if line.starts_with("usage_usec ") { u.cpu_us = num(line[11..line.len()]); break }
+    }
+    u.memory = level("$root/memory.current")
+    u.pids = level("$root/pids.current")
+    for line in read("$root/io.stat").lines() {
+        let v = words(line)
+        if v.is_empty() || !physical.contains(v[0]) { continue }
+        for k in v {
+            if k.starts_with("rbytes=") { u.a += num(k[7..k.len()]) }
+            if k.starts_with("wbytes=") { u.b += num(k[7..k.len()]) }
+        }
+    }
+}
+priv fn units_of(mut f: Frame, prev: Frame, mut w: Watch) needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    if std.os.target_os() != 0u8 { return }
+    if !w.eager && prev.unit_ns != 0 && sub(f.time_ns, prev.unit_ns) < 2000000000 {
+        f.units = prev.units.clone()
+        f.unit_ns = prev.unit_ns
+        return
+    }
+    if w.walked == 0 || w.stale || sub(f.time_ns, w.walked) >= 6000000000 {
+        w.groups.clear()
+        walk("", 0, mut w.groups)
+        // Listing containers costs the engine about 100 ms of processor time, so only ask when the running set changes.
+        let running = ""
+        for g in w.groups { if g.kind == "container" { running.push(g.id) } }
+        if w.asked == 0 || w.stale || running != w.running || sub(f.time_ns, w.asked) >= 60000000000 {
+            // An engine that was too busy to answer gets another try at the next walk.
+            if containers(mut w) || w.engine.is_empty() { w.asked = f.time_ns; w.running = move running }
+        }
+        w.physical.clear()
+        for line in read("/proc/diskstats").lines() {
+            let v = words(line)
+            if v.len() > 3 && !layered(v[2]) && (std.sys.Fs.exists("/sys/block/${v[2]}") ?? false) {
+                w.physical.push("${v[0]}:${v[1]}")
+            }
+        }
+        w.walked = f.time_ns
+        w.stale = false
+    }
+    let before: Map<str, u64> = Map.new()
+    for i in 0..prev.units.len() { before.insert(prev.units[i].id.clone(), i) }
+    let ns = sub(f.time_ns, prev.unit_ns)
+    for g in w.groups {
+        let u = g.clone()
+        measure_unit(mut u, w.physical)
+        // The group vanished between walks.
+        if u.pids == 0 && u.cpu_us == 0 { continue }
+        if before.lookup(u.id) is .Some(i) {
+            let old = prev.units[i]
+            if old.path == u.path {
+                u.cpu10 = rate(sub(u.cpu_us, old.cpu_us), ns, 1000000)
+                u.read = rate(sub(u.a, old.a), ns, 1000000000)
+                u.write = rate(sub(u.b, old.b), ns, 1000000000)
+            }
+        }
+        f.units.push(move u)
+    }
+    for c in w.containers {
+        let id = "container:${c.id}"
+        let name = if c.names.is_empty() {
+            c.id[0..std.num.min(12, c.id.len())].clone()
+        } else {
+            c.names[0].replace("/", "")
+        }
+        let live = false
+        for u in mut f.units {
+            if u.id == id {
+                u.name = name.clone()
+                u.image = c.image.clone()
+                u.state = c.status.clone()
+                live = true
+            }
+        }
+        if !live {
+            f.units.push(Unit {
+                id: move id,
+                name: move name,
+                kind: "container",
+                state: if c.status.is_empty() { c.state.clone() } else { c.status.clone() },
+                image: c.image.clone(),
+            })
+        }
+    }
+    f.units.sort_by { a, b => if a.cpu10 != b.cpu10 { b.cpu10.cmp(a.cpu10) } else { b.memory.cmp(a.memory) } }
+    f.unit_ns = f.time_ns
+}
+
+/// The unit's own file name, without the prefix that says whose manager owns it.
+priv fn unit_file(u: Unit) -> str { u.id.replace("user:", "").replace("system:", "") }
+priv fn unit_at(f: Frame, text: str) -> u64 {
+    for i in 0..f.units.len() { if f.units[i].id == text || f.units[i].name == text { return i } }
+    let want = std.text.ascii_lower_str(text)
+    let found = NONE
+    for i in 0..f.units.len() {
+        if !std.text.ascii_lower_str(f.units[i].name).contains(want) { continue }
+        if found != NONE { return NONE }
+        found = i
+    }
+    found
+}
+/// Docker prefixes each chunk of a log with an eight byte header unless the container has a terminal.
+priv fn unframe(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i+8 <= b.len && b[i] <= 2 && b[i+1] == 0 && b[i+2] == 0 && b[i+3] == 0 {
+        let n = std.bytes.load_u32_be(b, i+4).to_u64()
+        let end = std.num.min(b.len, i+8+n)
+        out.push_bytes(b[i+8..end])
+        i = end
+    }
+    if i == 0 { out.push_bytes(b) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+/// Recent log lines, oldest first.
+priv fn unit_logs(u: Unit, w: Watch, lines: u64) -> Vec<str> needs { std.os.Libc, std.sys.Process } {
+    let text = ""
+    if u.kind == "container" {
+        let body = docker(
+            w.engine,
+            "GET",
+            "/containers/${u.id[10..u.id.len()]}/logs?stdout=1&stderr=1&tail=$lines",
+            1500,
+        ) ?? return ["The container engine did not answer"]
+        text = unframe(body.view_of())
+    } else {
+        let c = std.sys.command("journalctl")
+        if u.id.starts_with("user:") { std.sys.arg(mut c, "--user") }
+        for a in ["-u", unit_file(u), "-n", "$lines", "--no-pager", "-o", "short-iso", "-q"] {
+            std.sys.arg(mut c, a)
+        }
+        std.sys.timeout(mut c, 2000000000)
+        let r = std.sys.Process.run_status(c) ?? return ["journalctl is not available"]
+        text = r.stdout.clone()
+    }
+    let out: Vec<str> = []
+    for line in text.lines() { if !line.trim().is_empty() { out.push(terminal.sanitize(line)) } }
+    out
+}
+/// Starts, stops or restarts a unit. Returns what to tell the user.
+priv fn unit_action(u: Unit, verb: str, w: Watch) -> str needs { std.os.Libc, std.sys.Process } {
+    let past = match verb { "stop" => "Stopping", "start" => "Starting", _ => "Restarting" }
+    if u.kind == "container" {
+        // The engine waits out the grace period before it answers, so 15 seconds covers a normal stop.
+        let done = docker(w.engine, "POST", "/containers/${u.id[10..u.id.len()]}/$verb", 15000).is_some()
+        return if done { "Done. ${u.name}: $verb" } else { "The container engine refused or timed out" }
+    }
+    let c = std.sys.command("systemctl")
+    if u.id.starts_with("user:") { std.sys.arg(mut c, "--user") }
+    for a in ["--no-ask-password", "--no-block", verb.clone(), "--", unit_file(u)] { std.sys.arg(mut c, a) }
+    std.sys.timeout(mut c, 3000000000)
+    let r = std.sys.Process.run_status(c) ?? return "systemctl is not available"
+    if r.status == (std.sys.Exit.Code { code: 0 }) { return "$past ${u.name}" }
+    let why = r.stderr.lines()
+    if r.stderr.contains("uthentication") || r.stderr.contains("denied") {
+        return "Not permitted. ${u.name} is a system service, so use sudo systemctl $verb"
+    }
+    if why.is_empty() { "systemctl failed" } else { terminal.sanitize(why[0]) }
+}

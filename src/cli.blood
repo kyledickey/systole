@@ -1,0 +1,484 @@
+namespace systole
+
+priv struct Verb {
+    priv name: str
+    priv args: str
+    priv about: str
+    priv group: str
+    /// Flags beyond --json, space separated.
+    priv flags: str = ""
+    priv json: bool = true
+    priv more: str = ""
+    priv examples: Vec<str> = []
+}
+priv struct Flag {
+    priv name: str
+    priv value: str
+    priv about: str
+}
+priv struct Args {
+    priv verb: str = ""
+    priv words: Vec<str> = []
+    priv flags: Map<str, str> = Map.new()
+}
+
+priv fn verbs() -> Vec<Verb> {
+    [
+        Verb {
+            name: "status",
+            args: "",
+            group: "Look",
+            about: "The whole machine at a glance",
+            examples: ["systole status", "systole status --json > before.json"],
+        },
+        Verb {
+            name: "why",
+            args: "",
+            group: "Look",
+            about: "Explain what is slowing the machine down",
+            more: "Watches for two seconds, then lists likely causes with evidence, worst first.\nExits 1 when it finds something serious, so scripts can branch on it.",
+            flags: "seconds",
+            examples: ["systole why", "systole why --seconds 10 --json"],
+        },
+        Verb {
+            name: "top",
+            args: "[TEXT]",
+            group: "Look",
+            about: "Busiest processes, optionally only those matching TEXT",
+            flags: "sort limit",
+            examples: ["systole top", "systole top --sort memory --limit 5", "systole top postgres --json"],
+        },
+        Verb {
+            name: "inspect",
+            args: "PID",
+            group: "Look",
+            about: "Everything about one process",
+            examples: ["systole inspect 1234"],
+        },
+        Verb {
+            name: "services",
+            args: "[TEXT]",
+            group: "Look",
+            about: "Containers and system services with their own usage",
+            flags: "sort limit",
+            more: "Reads control groups, so it counts every process a service started. Linux only.",
+            examples: [
+                "systole services",
+                "systole services postgres",
+                "systole services --sort memory --limit 10",
+            ],
+        },
+        Verb {
+            name: "logs",
+            args: "SERVICE",
+            group: "Look",
+            about: "Recent log lines from a container or service",
+            flags: "limit",
+            examples: ["systole logs docker", "systole logs my-container --limit 200"],
+        },
+        Verb {
+            name: "net",
+            args: "",
+            group: "Look",
+            about: "Bandwidth by app, connections and listening ports",
+            flags: "limit seconds",
+            more: "Counts TCP. UDP, which includes most QUIC video and calls, is only in the interface totals.\nSockets owned by other users show no app unless you run it as root.",
+            examples: ["systole net", "systole net --seconds 5"],
+        },
+        Verb {
+            name: "disks",
+            args: "",
+            group: "Look",
+            about: "Space and activity for every disk",
+            examples: ["systole disks"],
+        },
+        Verb {
+            name: "gpu",
+            args: "",
+            group: "Look",
+            about: "GPU load, memory, power and the apps using it",
+            examples: ["systole gpu"],
+        },
+
+        Verb {
+            name: "serve",
+            args: "",
+            group: "Look",
+            about: "Open a live web page with a body map and hours of history",
+            flags: "share control port hours interval no-open",
+            more: "Only this computer can connect unless you add --share. Other devices then need the pairing\ncode it prints, and can only look unless you also add --control.\nHistory lives in memory and is gone when it stops.",
+            examples: [
+                "systole serve",
+                "systole serve --share lan",
+                "systole serve --share tailscale --control",
+            ],
+        },
+
+        Verb {
+            name: "end",
+            args: "PID",
+            group: "Act",
+            about: "Ask a process to exit",
+            flags: "force",
+            json: false,
+            examples: ["systole end 1234", "systole end 1234 --force"],
+        },
+        Verb {
+            name: "pause",
+            args: "PID",
+            group: "Act",
+            about: "Freeze a process where it is",
+            json: false,
+            examples: ["systole pause 1234"],
+        },
+        Verb {
+            name: "resume",
+            args: "PID",
+            group: "Act",
+            about: "Continue a paused process",
+            json: false,
+            examples: ["systole resume 1234"],
+        },
+        Verb {
+            name: "renice",
+            args: "PID",
+            group: "Act",
+            about: "Lower a process's priority",
+            json: false,
+            more: "Sets its nice value to 10.",
+            examples: ["systole renice 1234"],
+        },
+        Verb {
+            name: "start",
+            args: "SERVICE",
+            group: "Act",
+            about: "Start a container or service",
+            json: false,
+            examples: ["systole start my-container"],
+        },
+        Verb {
+            name: "stop",
+            args: "SERVICE",
+            group: "Act",
+            about: "Stop a container or service",
+            json: false,
+            examples: ["systole stop my-container"],
+        },
+        Verb {
+            name: "restart",
+            args: "SERVICE",
+            group: "Act",
+            about: "Restart a container or service",
+            json: false,
+            more: "User services and containers work as they are. System services need root.",
+            examples: ["systole restart my-container"],
+        },
+
+        Verb {
+            name: "run",
+            args: "COMMAND...",
+            group: "Measure",
+            about: "Run a command and report everything it used",
+            flags: "interval no-save",
+            more: "Follows every child process. The report goes to standard error, so the command's own\noutput still pipes cleanly. With --json the report is standard output and the command's\noutput moves to standard error. Exits with the command's own exit code.\nRun the same command again in the same folder to see what changed.",
+            examples: ["systole run cargo build", "systole run --json make -j8 2> build.log"],
+        },
+        Verb {
+            name: "runs",
+            args: "",
+            group: "Measure",
+            about: "Past runs and how they compare",
+            flags: "limit",
+            examples: ["systole runs"],
+        },
+        Verb {
+            name: "record",
+            args: "[FILE]",
+            group: "Measure",
+            about: "Record samples, one JSON object per line",
+            flags: "interval count",
+            json: false,
+            more: "Without FILE it writes to standard output. Stops at --count samples or Ctrl-C.\nRecordings contain process names and connection addresses, so keep them private.",
+            examples: [
+                "systole record session.ndjson --count 240",
+                "systole record --interval 1000 | jq .vitals",
+            ],
+        },
+        Verb {
+            name: "replay",
+            args: "FILE",
+            group: "Measure",
+            about: "Open a recording in the dashboard",
+            flags: "history config no-mouse",
+            json: false,
+            examples: ["systole replay session.ndjson"],
+        },
+        Verb {
+            name: "diff",
+            args: "BEFORE AFTER",
+            group: "Measure",
+            about: "What started, exited or grew between two status files",
+            examples: ["systole diff before.json after.json"],
+        },
+
+        Verb {
+            name: "doctor",
+            args: "",
+            group: "Help",
+            about: "Which readings work on this machine, and what they cost",
+        },
+        Verb { name: "schema", args: "", group: "Help", about: "Units used in recordings and status --json" },
+        Verb {
+            name: "help", args: "[COMMAND]", group: "Help", about: "Help for one command", json: false,
+            examples: ["systole help run"],
+        },
+    ]
+}
+priv fn flag_list() -> Vec<Flag> {
+    [
+        Flag { name: "json", value: "", about: "Print JSON instead of text" },
+        Flag { name: "sort", value: "KEY", about: "cpu, memory, network, disk or name. cpu by default" },
+        Flag { name: "limit", value: "N", about: "Show at most N rows" },
+        Flag { name: "seconds", value: "N", about: "Watch for N seconds before answering. 2 by default" },
+        Flag { name: "count", value: "N", about: "Stop after N samples" },
+        Flag { name: "force", value: "", about: "Kill it at once, without letting it clean up" },
+        Flag { name: "no-save", value: "", about: "Leave this run out of the history" },
+        Flag {
+            name: "interval",
+            value: "MS",
+            about: "Milliseconds between samples, 20 to 60000. 250 by default, 100 for run",
+        },
+        Flag { name: "history", value: "N", about: "Samples kept for rewinding, 2 to 2400. 480 by default" },
+        Flag { name: "config", value: "FILE", about: "Use these settings and leave your saved ones alone" },
+        Flag { name: "share", value: "WHERE", about: "Let other devices connect: lan or tailscale" },
+        Flag { name: "control", value: "", about: "Let paired devices end processes and stop services" },
+        Flag { name: "port", value: "N", about: "Port to listen on. 12080 by default" },
+        Flag { name: "hours", value: "N", about: "Hours of history to keep, up to 72. 6 by default" },
+        Flag { name: "no-open", value: "", about: "Do not open the browser" },
+        Flag { name: "no-mouse", value: "", about: "Leave the mouse to the terminal" },
+        Flag { name: "help", value: "", about: "Show help" },
+        Flag { name: "version", value: "", about: "Show the version" },
+    ]
+}
+priv const VERSION: str = "0.1.0"
+priv const DASHBOARD_FLAGS: str = "interval history config no-mouse version"
+
+priv fn verb_at(name: str) -> u64 {
+    let all = verbs()
+    for i in 0..all.len() { if all[i].name == name { return i } }
+    NONE
+}
+/// Edits needed to turn one word into the other.
+priv fn distance(a: str, b: str) -> u64 {
+    let row: Vec<u64> = []
+    for j in 0..=b.len() { row.push(j) }
+    for i in 0..a.len() {
+        let diagonal = row[0]
+        row[0] = i+1
+        for j in 0..b.len() {
+            let above = row[j+1]
+            row[j+1] = std.num.min(
+                std.num.min(above, row[j])+1,
+                diagonal+(if a.byte(i) == b.byte(j) { 0 } else { 1 }),
+            )
+            diagonal = above
+        }
+    }
+    row[b.len()]
+}
+priv fn nearest(word: str, from: Vec<str>) -> str {
+    let best = ""
+    let gap: u64 = 3
+    for f in from { let d = distance(word, f); if d < gap { gap = d; best = f.clone() } }
+    best
+}
+
+priv fn parse_args(args: Vec<str>) -> Result<Args, str> {
+    let out = Args {}
+    let i: u64 = 0
+    if !args.is_empty() { if !args[0].starts_with("-") { out.verb = args[0].clone(); i = 1 } }
+    let known = verb_at(out.verb)
+    if !out.verb.is_empty() && known == NONE {
+        let names = verbs().map { v => v.name.clone() }
+        let close = nearest(out.verb, names)
+        return .Err("There is no command called ${out.verb}.${if close.is_empty() { " See systole help" } else { " Did you mean $close?" }}")
+    }
+    let list = verbs()
+    let allowed = words(if known == NONE { DASHBOARD_FLAGS } else { list[known].flags })
+    allowed.push("help")
+    if known != NONE { if list[known].json { allowed.push("json") } }
+    let flags = flag_list()
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        // Everything after the command to run belongs to it, flags included.
+        if out.verb == "run" && (a == "--" || !a.starts_with("-")) {
+            if a != "--" { out.words.push(move a) }
+            while i < args.len() { out.words.push(args[i].clone()); i += 1 }
+            break
+        }
+        if !a.starts_with("-") || a == "-" { out.words.push(move a); continue }
+        let name = match a {
+            "-h" => "help",
+            "-j" => "json",
+            "-n" => "limit",
+            "-f" => "force",
+            "-V" | "-v" => "version",
+            _ => a.replace("--", ""),
+        }
+        let value = ""
+        let given = false
+        if a.starts_with("--") {
+            name = a[2..a.len()].clone()
+            let cut = name.find("=") ?? NONE
+            if cut != NONE {
+                value = name[cut+1..name.len()].clone()
+                name = name[0..cut].clone()
+                given = true
+            }
+        }
+        if !allowed.contains(name) {
+            let close = nearest(name, allowed)
+            return .Err("${if out.verb.is_empty() { "systole" } else { out.verb }} has no option $a.${if close.is_empty() { "" } else { " Did you mean --$close?" }}")
+        }
+        for f in flags {
+            if f.name != name { continue }
+            if f.value.is_empty() { value = "yes"; break }
+            if !given {
+                if i >= args.len() { return .Err("--$name needs a value: ${f.about}") }
+                value = args[i].clone()
+                i += 1
+            }
+            if f.value == "N" || f.value == "MS" {
+                let n = std.num.parse_u64(value) ?? NONE
+                let (least, most) = match name {
+                    "interval" => (20u64, 60000u64),
+                    "history" => (2u64, 2400u64),
+                    "seconds" => (1u64, 3600u64),
+                    "port" => (1u64, 65535u64),
+                    "hours" => (1u64, 72u64),
+                    _ => (1u64, NONE-1),
+                }
+                let ok = n >= least && n <= most
+                if !ok { return .Err("--$name cannot be $value. ${f.about}") }
+            }
+            if name == "share" && value != "lan" && value != "tailscale" {
+                return .Err("--share cannot be $value. Use lan or tailscale")
+            }
+            if name == "sort" {
+                let keys: Vec<str> = ["cpu", "memory", "network", "disk", "name"]
+                if !keys.contains(value) { return .Err("--sort cannot be $value. Use ${f.about}") }
+            }
+        }
+        out.flags.insert(move name, move value)
+    }
+    .Ok(out)
+}
+priv fn has(a: Args, name: str) -> bool { a.flags.contains(name) }
+priv fn flag_num(a: Args, name: str, fallback: u64) -> u64 {
+    if a.flags.lookup(name) is .Some(v) { num(v) } else { fallback }
+}
+priv fn flag_text(a: Args, name: str) -> str { a.flags.lookup(name) ?? "" }
+
+/// Colour only when a person is looking. Everything else gets clean text.
+@derive(Copy)
+priv struct Pen {
+    priv on: bool = false
+    priv width: u64 = 100
+}
+priv fn tint(pen: Pen, text: str, color: u64) -> str {
+    if !pen.on { return text.clone() }
+    "\x1b[38;2;${color/65536%256};${color/256%256};${color%256}m$text\x1b[0m"
+}
+priv fn strong(pen: Pen, text: str) -> str { if pen.on { "\x1b[1m$text\x1b[0m" } else { text.clone() } }
+priv fn quiet(pen: Pen, text: str) -> str { if pen.on { "\x1b[2m$text\x1b[0m" } else { text.clone() } }
+priv fn fit(text: str, w: u64) -> str {
+    if cells(text) <= w { return text.clone() }
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n+1 >= w { break }
+        out.push(std.text.from_scalar(c))
+        n += 1
+    }
+    "$out…"
+}
+priv fn left(text: str, w: u64) -> str { "$text${std.text.repeat(" ", sub(w, cells(text)))}" }
+
+/// Rows of text with aligned columns. A heading starting with > is right aligned. The last column takes what is left.
+priv fn grid(pen: Pen, heads: Vec<str>, rows: Vec<Vec<str>>, colors: Vec<u64>) -> str {
+    let wide: Vec<u64> = []
+    for c in 0..heads.len() {
+        let n = cells(heads[c].replace(">", ""))
+        for r in rows { n = std.num.max(n, cells(r[c])) }
+        wide.push(if c+1 < heads.len() { std.num.min(n, 34) } else { n })
+    }
+    let used: u64 = 0
+    for c in 0..sub(heads.len(), 1) { used += wide[c]+2 }
+    let last = heads.len()-1
+    if pen.on { wide[last] = std.num.min(wide[last], std.num.max(8, sub(pen.width, used))) }
+    let out = ""
+    for i in 0..=rows.len() {
+        let line = ""
+        for c in 0..heads.len() {
+            let flush = heads[c].starts_with(">")
+            let raw = if i == 0 { heads[c].replace(">", "") } else { rows[i-1][c].clone() }
+            let text = if pen.on || c < last { fit(raw, wide[c]) } else { raw.clone() }
+            text = if flush {
+                pad(text, wide[c])
+            } else if c == last {
+                text.clone()
+            } else {
+                left(text, wide[c])
+            }
+            line.push(if i == 0 {
+                quiet(pen, text)
+            } else if colors[c] == 1 {
+                quiet(pen, text)
+            } else if colors[c] > 1 {
+                tint(pen, text, colors[c])
+            } else {
+                text.clone()
+            })
+            if c < last { line.push("  ") }
+        }
+        out.push(if pen.on { line } else { line.trim_end() })
+        out.push("\n")
+    }
+    out
+}
+
+priv fn overview_help(pen: Pen) -> str {
+    let p = shades(0)
+    let out = "${strong(pen, "systole")}  a system monitor with a heartbeat\n\n  ${tint(pen, left("systole", 26), p.cpu)}Open the dashboard. Press esc in it for everything\n"
+    let group = ""
+    for v in verbs() {
+        if v.group != group { group = v.group.clone(); out.push("\n${quiet(pen, group)}\n") }
+        out.push("  ${tint(pen, left("systole ${v.name}${if v.args.is_empty() { "" } else { " ${v.args}" }}", 26), p.cpu)}${v.about}\n")
+    }
+    out.push("\nMost commands take ${strong(pen, "--json")}. ${strong(pen, "systole help COMMAND")} shows options and examples.\n\n${quiet(pen, "Dashboard options")}\n")
+    out.push(options_help(pen, DASHBOARD_FLAGS, false))
+    out
+}
+priv fn options_help(pen: Pen, flags: str, json: bool) -> str {
+    let out = ""
+    let wanted = words(flags)
+    if json { wanted.push("json") }
+    for f in flag_list() {
+        if wanted.contains(f.name) {
+            out.push("  ${tint(pen, left("--${f.name}${if f.value.is_empty() { "" } else { " ${f.value}" }}", 18), shades(0).cpu)}${f.about}\n")
+        }
+    }
+    out
+}
+priv fn verb_help(pen: Pen, v: Verb) -> str {
+    let out = "${v.about}.\n\n  ${strong(pen, "systole ${v.name}${if v.flags.is_empty() && !v.json { "" } else { " [OPTIONS]" }}${if v.args.is_empty() { "" } else { " ${v.args}" }}")}\n"
+    if !v.more.is_empty() { out.push("\n${v.more}\n") }
+    let options = options_help(pen, v.flags, v.json)
+    if !options.is_empty() { out.push("\n${quiet(pen, "Options")}\n$options") }
+    if !v.examples.is_empty() {
+        out.push("\n${quiet(pen, "Examples")}\n")
+        for e in v.examples { out.push("  $e\n") }
+    }
+    out
+}

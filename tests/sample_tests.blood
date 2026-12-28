@@ -1,0 +1,94 @@
+namespace systole
+
+test "comm may contain spaces and closing parentheses" {
+    let line = "123 (one ) two) S 42 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 900 99999 4 0"
+    let .Some(t) = parse_task(123, line, 4096) else { assert false; return }
+    assert t.name == "one ) two"
+    assert t.parent == 42
+    assert t.ticks == 21
+    assert t.start == 900
+    assert t.rss == 16384
+    assert parse_task(1, "1 (gone)", 4096).is_none()
+}
+test "elapsed time and task identity drive CPU" {
+    let old = Frame { time_ns: 10, tasks: [Task { pid: 7, start: 1, name: "worker", ticks: 20, rss: 0 }] }
+    let f = Frame { time_ns: 250000010, tasks: [Task { pid: 7, start: 1, name: "worker", ticks: 70, rss: 0 }] }
+    measure(mut f, old)
+    assert f.tasks[0].cpu10 == 2000
+    f.tasks[0].cpu10 = 0
+    f.tasks[0].start = 2
+    measure(mut f, old)
+    assert f.tasks[0].cpu10 == 0
+}
+test "device ordering changes and resets do not create spikes" {
+    let prev = Frame { time_ns: 1, networks: [Counter { name: "eth0", a: 40, b: 100 }] }
+    let f = Frame {
+        time_ns: 500000001,
+        networks: [Counter { name: "eth1", a: 999, b: 300 }, Counter { name: "eth0", a: 60, b: 0 }],
+    }
+    measure(mut f, prev)
+    assert f.networks[0].first == 0
+    assert f.networks[1].first == 40
+    assert f.networks[1].second == 0
+}
+test "history evicts oldest and round trips" {
+    let frames: Vec<Frame> = []
+    for i in 0..4 { retain(mut frames, Frame { time_ns: i }, 2) }
+    assert frames.len() == 2
+    assert frames[0].time_ns == 2
+    let f = std.json.decode<Frame>(std.json.encode(frames[1]))?
+    assert f.time_ns == 3
+}
+test "decode proc addresses" {
+    assert endpoint("0100007F:1F90") == "127.0.0.1:8080"
+    assert endpoint("00000000000000000000000001000000:0050") == "[0000:0000:0000:0000:0000:0000:0000:0001]:80"
+}
+test "Linux stat fixture from a running systemd" {
+    let line = "1 (systemd) S 0 1 1 0 -1 4194560 1391286 8257196023 30642 4664135 3961 1512 1773523 1095084 20 0 1 0 14 23330816 2806 18446744073709551615"
+    let .Some(t) = parse_task(1, line, 4096) else { assert false; return }
+    assert t.start == 14
+    assert t.rss == 11493376
+    assert t.ticks == 5473
+}
+test "process changes distinguish reused PIDs and memory growth" {
+    let t = Task { pid: 9, start: 1, name: "worker", ticks: 1, rss: 30 }
+    let a = Frame { tasks: [t.clone()] }
+    let b = Frame { tasks: [move t] }
+    b.tasks[0].rss = 50
+    assert changes(a, b).rss_growth[0].bytes == 20
+    b.tasks[0].start = 3
+    let d = changes(a, b)
+    assert d.exited.len() == 1
+    assert d.started.len() == 1
+    assert d.rss_growth.is_empty()
+}
+test "layered devices do not count twice" {
+    let f = sample(1)
+    assert metric(f[0], 3) == 5000
+    assert metric(f[0], 4) == 30
+}
+test "older frames keep active and largest processes" {
+    let f = Frame {}
+    for i in 0..100 {
+        f.tasks.push(Task { pid: i, start: 1, name: "t", ticks: 0, rss: 1000-i, load10: if i < 5 { 9 } else { 0 } })
+    }
+    thin(mut f)
+    assert f.tasks.len() == 45
+}
+priv fn called(path: str) -> str {
+    let u = describe(path) ?? return ""
+    u.name.clone()
+}
+test "control group names become names people know" {
+    assert called("/system.slice/docker.service") == "docker"
+    assert called("/user.slice/user@1000.service/app.slice/app-Hyprland-dev.zed.Zed-9d52ad7b.scope") == "Zed"
+    assert called("/user.slice/user@1000.service/app.slice/app-1password-3060.scope") == "1password"
+    assert called("/user.slice/user@1000.service/a/app-dbus\\x2d:1.2\\x2dorg.kde.kwalletd6@0.service") == "kwalletd6"
+    assert describe("/user.slice/user-1000.slice/user@1000.service").is_none()
+    let .Some(c) = describe("/system.slice/docker-9c3cdd8123e835fe0aecf7f7.scope") else { assert false; return }
+    assert c.id == "container:9c3cdd8123e835fe0aecf7f7"
+}
+test "stalled time parses to tenths" {
+    assert stalled("some avg10=86.73 avg60=87.28 avg300=89.06 total=1") == 867
+    assert stalled("full avg10=0.00 avg60=0.00 avg300=0.00 total=0") == 0
+}
