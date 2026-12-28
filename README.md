@@ -91,15 +91,15 @@ a second. Mounts and slower sensors refresh every five seconds.
 `systole serve` opens a page in your browser, drawn by the same Blood code
 compiled to WebAssembly.
 
-- **Body map.** The heart is the processor and beats faster under load, with one
-  tick around it for each core. The lungs fill with memory, the head is the GPU,
-  the kidneys are disks and the arms are the network. Each app is a cell: size is
-  memory, colour is processor time. Blood moves with the real readings. Click
-  anything to open it.
+- **Readings.** Processor, memory, GPU, disk and network sit beside their own lane
+  of the timeline. Click one for its cores, temperatures, volumes and main users.
 - **Deep timeline.** Six hours by default, zooming from all of it to single
   samples. Click to go back to a moment. Drag across a stretch to see which apps
   were responsible, compared with the same length just before.
 - **Apps, processes, services and network**, with search, logs and controls.
+
+The page is set in Berkeley Mono where it is installed and the system's monospace font
+elsewhere. The font is licensed, so systole neither includes nor sends it.
 
 Processes and connections are kept for two minutes. Before that, history holds the
 vitals at full resolution and the main apps once a second. All of it is in memory and
