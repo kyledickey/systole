@@ -11,14 +11,14 @@
 </head>
 <body>
 <header id="top">
-  <a class="logo" href="/">systole</a>
+  <a class="logo" href="/"><svg viewBox="0 0 20 24" aria-hidden="true"><path d="M10 1C14 8 18 11 18 16a8 7.5 0 0 1-16 0C2 11 6 8 10 1Z"/></svg>systole</a>
   <div id="host"></div>
   <div id="state" aria-live="polite"></div>
-  <details id="pick"><summary>Theme</summary><div id="themes"></div></details>
+  <details id="pick"><summary>Settings</summary><div id="settings"></div></details>
 </header>
 <main>
   <section id="time" aria-label="Timeline">
-    <div class="bar"><p>Click to go back in time. Drag to ask what was responsible. Scroll to zoom.</p><div id="windows"></div></div>
+    <div class="bar"><p>Point to see which apps, click to go back, drag to add up, scroll to zoom</p><div id="windows"></div></div>
     <div id="vitals"></div>
     <canvas id="chart" tabindex="0" role="application" aria-label="Timeline. Left and right arrows step through time."></canvas>
   </section>
@@ -29,6 +29,8 @@
   </section>
   <aside id="side" aria-label="Details"></aside>
 </main>
+<div id="tip" hidden></div>
+<div id="menu" role="menu" hidden></div>
 <div id="toast" role="status"></div>
 <noscript>This page needs JavaScript and WebAssembly.</noscript>
 </body>

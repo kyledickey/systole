@@ -43,7 +43,7 @@ function act(what) {
   const { ui: next, post } = JSON.parse(text('web_step', put('ui', uiBytes), put('what', packer.encode(what))))
   setUi(JSON.stringify(next))
   if (post) send(post)
-  if (/^(theme|view|sort|window|zoom)/.test(what)) save()
+  if (/^(theme|view|sort|window|zoom|set)/.test(what)) save()
   if (/^view/.test(what)) $('query').value = ''
   dirty = moved = true
 }
@@ -74,6 +74,7 @@ function morph(from, to) {
 }
 const shown = {}
 const clock = t => new Date(+t).toLocaleTimeString([], { hour12: false })
+const timed = html => html.replace(/(<time data-t='(\d+)'>)/g, (_, tag, ms) => tag + clock(ms))
 function render() {
   const parts = Object.fromEntries(text('web_view', put('ui', uiBytes), put('scene', scene), put('beat', beat), put('range', range)).split('\x1e').filter(Boolean).map(p => p.split('\x1f')))
   if (!parts['@ui']) return
@@ -82,7 +83,7 @@ function render() {
     if (id[0] === '@' || shown[id] === parts[id]) continue
     shown[id] = parts[id]
     const t = document.createElement('template')
-    t.innerHTML = parts[id].replace(/(<time data-t='(\d+)'>)/g, (_, tag, ms) => tag + clock(ms))
+    t.innerHTML = timed(parts[id])
     morph($(id), t.content)
   }
   if (shown.theme !== parts['@theme']) $('theme').textContent = shown.theme = parts['@theme']
@@ -119,14 +120,15 @@ function connect() {
     const { at, open, from, to, follow } = ui ?? {}
     setUi(text('web_begin', put('hello', packer.encode(e.data)), put('saved', packer.encode(saved))))
     if (at !== undefined) setUi(JSON.stringify({ ...ui, at, open, from, to, follow }))
-    dirty = moved = true
+    act(`size:${$('table').clientWidth}:${$('table').clientHeight}`)
   })
   live.addEventListener('beat', e => {
     beat = packer.encode(e.data)
     const b = JSON.parse(e.data)
     vitals = b.frame.vitals
     gpu = b.frame.gpus.length > 0
-    act(`beat:${b.t}:${b.first}`)
+    cores = b.frame.cores
+    act(`beat:${b.t}:${b.first}:${b.ms}:${b.hours}`)
     if (rows.length && loadedTo >= b.t - 5000) {
       const more = new Float32Array(rows.length + 11)
       more.set(rows)
@@ -179,7 +181,7 @@ function paint(g, v, words) {
     case 6: g.fillStyle = ink(v[i++], v[i++]); g.fill(); break
     case 7: { const x = v[i++], y = v[i++], r = Math.max(0, v[i++]); g.moveTo(x + r, y); g.arc(x, y, r, 0, 7); break }
     case 8: {
-      const x = v[i++], y = v[i++], s = v[i++]
+      const x = v[i++], y = v[i++], s = v[i++] * [12, 13, 15][ui.size] / 13
       g.fillStyle = ink(v[i++], 1)
       g.textAlign = ['left', 'center', 'right'][v[i++]]
       g.font = `${v[i++] ? 700 : 400} ${s}px ${face}`
@@ -201,7 +203,7 @@ function fit(c) {
   return g
 }
 
-let dirty = false, moved = false, last = 0, gpu = true
+let dirty = false, moved = false, last = 0, gpu = true, cores = 1
 let from = 0, to = 0, cursor = -1, drag = null
 const calm = matchMedia('(prefers-reduced-motion: reduce)')
 function drawChart() {
@@ -232,6 +234,7 @@ addEventListener('pointerdown', e => {
   const b = e.target.closest?.('[data-do]')
   pressed = b && [b, b.dataset.do]
   if (!e.target.closest?.('#pick')) $('pick').open = false
+  if (!e.target.closest?.('#menu')) $('menu').hidden = true
 }, true)
 addEventListener('click', e => {
   const b = e.target.closest('[data-do]')
@@ -241,6 +244,34 @@ addEventListener('click', e => {
   act(what)
   if (/^(open|show|view:2)/.test(what) && innerWidth <= 1080 && ui.open) $('side').scrollIntoView({ behavior: 'smooth', block: 'nearest' })
 })
+// Right-click on any process, in the list, the map or the details.
+addEventListener('contextmenu', e => {
+  const row = e.target.closest('[data-do*=":pid:"]')
+  if (!row || row.closest('.acts, .find')) return
+  e.preventDefault()
+  const id = row.dataset.do.replace(/^\w+:/, ''), name = row.querySelector('b')?.textContent, pid = id.split(':')[1]
+  const can = ui.control && !ui.at, all = [['Details'], can && ['Pause', 'pause'], can && ['Resume', 'resume'], can && ['Lower priority', 'renice'], can && ['End', 'end'], can && ['Kill', 'force'], ['Copy PID ' + pid, 0, pid]]
+  const command = row.querySelector('small')?.textContent || row.title
+  if (command) all.push(['Copy command', 0, name ? `${name} ${command}` : command])
+  $('menu').replaceChildren(...all.filter(Boolean).map(([label, verb, copy]) => {
+    const b = document.createElement('button')
+    b.role = 'menuitem'
+    b.textContent = label
+    if (verb === 'end' || verb === 'force') b.className = 'danger'
+    b.onclick = () => {
+      $('menu').hidden = true
+      if (copy) return navigator.clipboard ? navigator.clipboard.writeText(copy).then(() => toast('Copied'), () => toast('The browser did not allow copying')) : toast('Copying needs the address on this computer')
+      if (/pause|resume|renice/.test(verb)) return act(`do:${verb}:${id}`)
+      act('show:' + id)
+      if (verb) act(`ask:${verb}:${id}`)
+    }
+    return b
+  }))
+  $('menu').hidden = false
+  $('menu').style.left = Math.min(e.clientX, innerWidth - $('menu').offsetWidth - 4) + 'px'
+  $('menu').style.top = Math.min(e.clientY, innerHeight - $('menu').offsetHeight - 4) + 'px'
+  $('menu').firstChild.focus({ preventScroll: true })
+})
 $('query').addEventListener('input', e => act('query:' + e.target.value))
 addEventListener('keydown', e => {
   if (e.ctrlKey || e.metaKey || e.altKey) return
@@ -248,8 +279,45 @@ addEventListener('keydown', e => {
   if (e.key === '/') { e.preventDefault(); return $('query').focus() }
   if (e.key === ' ' && e.target !== document.body && e.target !== chart) return
   if (e.key === 'Escape' && $('pick').open) return $('pick').open = false
+  if (!$('menu').hidden) {
+    if (e.key === 'Escape') $('menu').hidden = true
+    const next = { ArrowDown: 'nextSibling', ArrowUp: 'previousSibling' }[e.key]
+    if (next) { e.preventDefault(); document.activeElement[next]?.focus() }
+    return
+  }
   if (['Escape', ' ', 'ArrowLeft', 'ArrowRight'].includes(e.key)) { if (e.key !== 'Escape') e.preventDefault(); act('key:' + e.key) }
 })
+// The apps behind the moment under the pointer. One question at a time, and always the latest one.
+let tipFor = '', tipBusy = false
+async function tip(e) {
+  const box = chart.getBoundingClientRect(), lanes = gpu ? [0, 1, 2, 3, 4] : [0, 1, 3, 4]
+  const lane = lanes[Math.floor((e.clientY - box.top) / ((box.height - 24) / lanes.length))], width = ui.to - ui.from
+  const t = ui.from + width * (e.clientX - box.left) / box.width, step = Math.max(1000, width / box.width * 3)
+  if (e.pointerType === 'touch' || drag || lane === undefined || t < ui.first || t > ui.now) { tipFor = ''; return $('tip').hidden = true }
+  const want = `/range?from=${Math.round(Math.max(ui.first, t - step))}&to=${Math.round(t)}`
+  const place = () => {
+    // Under the timeline, so it never covers the readings it explains.
+    $('tip').style.left = Math.max(4, Math.min(e.clientX - $('tip').offsetWidth / 2, innerWidth - $('tip').offsetWidth - 4)) + 'px'
+    $('tip').style.top = Math.min(box.bottom + 4, innerHeight - $('tip').offsetHeight - 4) + 'px'
+  }
+  tipFor = want
+  place()
+  if (tipBusy) return
+  tipBusy = true
+  try {
+    const r = await fetch(want), b = new Uint8Array(await r.arrayBuffer())
+    if (r.ok && tipFor) {
+      const t = document.createElement('template')
+      t.innerHTML = timed(text('web_tip', put('tip', b), lane, ui.one ? 1 : cores))
+      morph($('tip'), t.content)
+      $('tip').hidden = false
+      place()
+    }
+  } catch {}
+  tipBusy = false
+  if (tipFor && tipFor !== want && lastMove) tip(lastMove)
+}
+let lastMove = null
 const across = e => { const r = chart.getBoundingClientRect(); return (e.clientX - r.left) / r.width }
 chart.addEventListener('pointerdown', e => {
   if (e.button > 1) return
@@ -258,6 +326,7 @@ chart.addEventListener('pointerdown', e => {
 })
 chart.addEventListener('pointermove', e => {
   cursor = across(e)
+  tip(lastMove = e)
   if (drag) {
     if (drag.pan) { act(`pan:${drag.b - cursor}`); drag.b = cursor; drag.went = true }
     else { drag.b = cursor; drag.on ||= Math.abs(e.clientX - drag.x) > 5 }
@@ -271,7 +340,7 @@ chart.addEventListener('pointerup', () => {
   act(d.on ? `select:${d.a}:${d.b}` : `pick:${d.a}`)
 })
 chart.addEventListener('pointercancel', () => { drag = null; moved = true })
-chart.addEventListener('pointerleave', () => { if (!drag) cursor = -1; moved = true })
+chart.addEventListener('pointerleave', () => { if (!drag) cursor = -1; moved = true; tipFor = ''; $('tip').hidden = true })
 // Someone scrolling down the page is not trying to zoom just because the timeline passed by.
 let scrolled = 0
 addEventListener('wheel', e => { if (e.target !== chart) scrolled = e.timeStamp }, { passive: true })
@@ -282,5 +351,6 @@ chart.addEventListener('wheel', e => {
   else act(`zoom:${Math.exp(e.deltaY * (e.deltaMode ? .05 : .0018))}:${across(e)}`)
 }, { passive: false })
 new ResizeObserver(() => moved = true).observe(chart)
+new ResizeObserver(() => act(`size:${$('table').clientWidth}:${$('table').clientHeight}`)).observe($('table'))
 connect()
 requestAnimationFrame(tick)

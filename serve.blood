@@ -35,6 +35,8 @@ priv struct Server {
     priv conns: Map<i32,Conn> = Map.new()
     priv sessions: Vec<(str,u64)> = []
     priv port: u64
+    /// Where settings changed on the page are saved. Empty saves nothing.
+    priv path: str = ""
     /// Address other devices reach, empty when only this computer may connect.
     priv shared: str = ""
     priv control: bool = false
@@ -182,7 +184,7 @@ priv fn vitals_event(v: Server) -> str {
     let f = v.frames[v.frames.len()-1]
     let level: u64 = 0
     for x in v.s.found { level = std.num.max(level,x.level) }
-    std.json.encode(Beat { t: v.a.last, first: first_time(v.a), level, frame: bare(f) })
+    std.json.encode(Beat { t: v.a.last, first: first_time(v.a), level, ms: v.s.ms, hours: v.a.keep/60, frame: bare(f) })
 }
 
 priv fn answer(mut v: Server,mut c: Conn,r: Request) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random, std.os.Libc, Native } {
@@ -402,10 +404,19 @@ priv fn serve(a: Args,pen: Pen,json: bool) -> u8 needs { std.sys.Fs, std.sys.Env
         if near >= 0 { port += step; break }
     }
     if near < 0 { return complain("Port $port is already in use. Choose another with --port") }
-    let s = State { ms: flag_num(a,"interval",250) }
+    let s = State {}
+    let hours: u64 = 6
     let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
     if !home.is_empty() { let mine = State {}; preset(mut mine,read("$home/.systole.conf")); s.theme = mine.theme }
-    let v = Server { a: Archive { keep: flag_num(a,"hours",6)*60 }, s: move s, w: watch(), port, control: has(a,"control"), key: secret(32), door: secret(32) }
+    let path = if home.is_empty() { "" } else { "$home/.systole-web.conf" }
+    for line in read(path).lines() {
+        if line.starts_with("interval=") && speeds().contains(num(line[9..line.len()])) { s.ms = num(line[9..line.len()]) }
+        if line.starts_with("hours=") && spans().contains(num(line[6..line.len()])) { hours = num(line[6..line.len()]) }
+    }
+    // What was asked for on the command line wins over what was saved.
+    s.ms = flag_num(a,"interval",s.ms)
+    hours = flag_num(a,"hours",hours)
+    let v = Server { a: Archive { keep: hours*60 }, s: move s, w: watch(), port, path: move path, control: has(a,"control"), key: secret(32), door: secret(32) }
     if v.key.len() != 32 || v.door.len() != 32 { drop_fd(near); return complain("The system has no random numbers to make a key from") }
     if std.os.target_os() == 0u8 { introduce(mut v.s) }
     if v.s.host.is_empty() { v.s.host = std.sys.Env.hostname() ?? "this computer" }

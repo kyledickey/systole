@@ -18,6 +18,9 @@ pub struct Ui {
     pub span: u64 = 600000
     pub follow: bool = true
     pub sel_a: u64 = 0
+    /// Size of the list in pixels, for the memory map.
+    pub w: u64 = 1000
+    pub h: u64 = 440
     pub sel_b: u64 = 0
     /// A change waiting for a yes.
     pub ask: str = ""
@@ -27,6 +30,17 @@ pub struct Ui {
     pub os: str = ""
     pub chip: str = ""
     pub lost: bool = false
+    /// Settings. These stay in the browser that made them.
+    pub size: u64 = 1
+    pub tight: bool = false
+    /// Processor use counts one busy core as 100%, instead of the whole machine.
+    pub one: bool = false
+    pub side: bool = true
+    /// Columns of the process list that are switched off.
+    pub off: str = ""
+    /// The server's own settings, as it last reported them.
+    pub ms: u64 = 250
+    pub hours: u64 = 6
 }
 @derive(std.Json)
 pub struct Step {
@@ -39,7 +53,7 @@ priv const SHORTEST: u64 = 5000
 priv const ROOM: u64 = 60000
 
 priv fn begin(h: Hello,saved: Ui) -> Ui {
-    let u = Ui { theme: if saved.theme == NONE { h.theme } else { saved.theme%builtin().len() }, view: saved.view%4, sort: saved.sort.clone(), span: std.num.clamp(saved.span,SHORTEST,259200000), control: h.control, owner: h.owner, host: h.host.clone(), os: h.os.clone(), chip: h.chip.clone() }
+    let u = Ui { theme: if saved.theme == NONE { h.theme } else { saved.theme%builtin().len() }, view: saved.view%5, sort: saved.sort.clone(), span: std.num.clamp(saved.span,SHORTEST,259200000), size: saved.size%3, tight: saved.tight, one: saved.one, side: saved.side, off: saved.off.clone(), control: h.control, owner: h.owner, host: h.host.clone(), os: h.os.clone(), chip: h.chip.clone() }
     if !columns_of(u.view).any({ c => c.key == u.sort }) { u.sort = "cpu" }
     u
 }
@@ -76,15 +90,27 @@ priv fn step(move u: Ui,what: str) -> Step {
         "beat" => {
             u.now = num(parts[0])
             if parts.len() > 1 { u.first = num(parts[1]) }
+            if parts.len() > 3 { u.ms = num(parts[2]); u.hours = num(parts[3]) }
             u.lost = false
             if u.follow { catch_up(mut u) }
         },
         "lost" => u.lost = true,
+        "set" => if parts.len() == 2 {
+            match parts[0] {
+                "size" => u.size = num(parts[1])%3,
+                "tight" => u.tight = parts[1] == "1",
+                "one" => u.one = parts[1] == "1",
+                "side" => u.side = parts[1] == "1",
+                "column" => u.off = if words(u.off).contains(parts[1]) { std.text.join(words(u.off).filter({ w => w != parts[1] })," ") } else { "${u.off} ${parts[1]}".trim() },
+                _ => (),
+            }
+        },
+        "size" => if parts.len() == 2 { u.w = std.num.max(200,num(parts[0])); u.h = std.num.max(200,num(parts[1])) },
         "open" => { u.ask = ""; u.open = if u.open == arg { "" } else { arg.clone() } },
         "show" => { u.ask = ""; u.open = arg.clone() },
         "close" => { u.ask = ""; u.open = "" },
         "view" => {
-            u.view = num(arg)%4
+            u.view = num(arg)%5
             u.query = ""
             let keep = columns_of(u.view).any({ c => c.key == u.sort })
             if !keep { u.sort = if u.view == 2 { "traffic" } else { "cpu" } }
@@ -139,7 +165,7 @@ priv fn step(move u: Ui,what: str) -> Step {
         "do" | "sure" => {
             let order = if verb == "sure" { u.ask.clone() } else { arg.clone() }
             let mark = order.find(":") ?? 0
-            if u.control && u.at == 0 && mark > 0 { post = .Some(Order { what: order[0..mark].clone(), id: order[mark+1..order.len()].clone() }) }
+            if u.control && mark > 0 && (u.at == 0 || order.starts_with("interval:") || order.starts_with("hours:")) { post = .Some(Order { what: order[0..mark].clone(), id: order[mark+1..order.len()].clone() }) }
             u.ask = ""
         },
         "key" => match arg {
@@ -163,6 +189,8 @@ priv fn whole(cpu10: u64,cores: u64) -> str {
     if cpu10 == 0 { return "0%" }
     if v == 0 { "<0.1%" } else { "${dec(v)}%" }
 }
+/// What 100% stands for: the whole machine, or one core for readers who chose that.
+priv fn per(u: Ui,cores: u64) -> u64 { if u.one { 1 } else { cores } }
 priv fn scale(v: u64,top: u64) -> str { "${dec(std.num.min(1000,rate(v,top,1000)))}%" }
 
 priv struct Column {
@@ -172,35 +200,50 @@ priv struct Column {
 priv fn col(key: str,name: str) -> Column { Column { key: key.clone(), name: name.clone() } }
 priv fn columns_of(view: u64) -> Vec<Column> {
     match view {
-        1 => [col("name","Service"),col("cpu","CPU"),col("memory","Memory"),col("down","Read"),col("up","Written"),col("count","Tasks")],
-        2 => [col("name","App"),col("down","Download"),col("up","Upload"),col("traffic","Total"),col("count","Connections")],
-        3 => [col("name","App"),col("cpu","CPU"),col("memory","Memory"),col("down","Download"),col("up","Upload"),col("count","Processes")],
-        _ => [col("name","Process"),col("cpu","CPU"),col("memory","Memory"),col("down","Download"),col("up","Upload"),col("count","Threads")],
+        1 => [col("name","Service"),col("trace","Last minute"),col("cpu","CPU"),col("memory","Memory"),col("down","Read"),col("up","Written"),col("count","Tasks")],
+        2 => [col("name","App"),col("trace","Last minute"),col("down","Download"),col("up","Upload"),col("traffic","Total"),col("count","Connections")],
+        3 => [col("name","App"),col("trace","Last minute"),col("cpu","CPU"),col("memory","Memory"),col("down","Download"),col("up","Upload"),col("count","Processes")],
+        _ => [col("name","Process"),col("pid","PID"),col("user","User"),col("trace","Last minute"),col("cpu","CPU"),col("memory","Memory"),col("down","Download"),col("up","Upload"),col("count","Threads")],
     }
 }
 priv fn quiet_rate(n: u64) -> str { if n == 0 { "<i>·</i>" } else { speed(n) } }
+/// A line without axes. Fewer than a minute of values sit at the right, where now is.
+priv fn trend(v: Vec<u64>,floor: u64,color: str) -> str {
+    if v.len() < 2 || !v.any({ x => x > 0 }) { return "" }
+    let top = std.num.max(1,floor)
+    for x in v { top = std.num.max(top,x) }
+    let line = ""
+    let from = sub(60,v.len())
+    for i in 0..v.len() { line.push("${if i == 0 { "M" } else { "L" }}${from+i},${20-(v[i].to_f64()*19.0/top.to_f64()).to_u64()}") }
+    "<svg class='spark' viewBox='0 0 60 20' preserveAspectRatio='none' style='--c:var(--$color)' aria-hidden='true'><path class='fill' d='${line}V20H${from}Z'/><path d='$line'/></svg>"
+}
 priv fn table_html(u: Ui,s: Scene) -> str {
+    if u.view == 4 { return map_html(u,s) }
     let cols = columns_of(u.view)
+    if u.view == 0 { let off = words(u.off); cols.retain({ c => !off.contains(c.key) }) }
     let out = "<table class='v${u.view}'><thead><tr>"
-    for c in cols { out.push("<th${if u.sort == c.key { " class='on' aria-sort='descending'" } else { "" }}><button data-do='sort:${c.key}'>${c.name}</button></th>") }
+    for c in cols { out.push("<th class='c-${c.key}${if u.sort == c.key { " on' aria-sort='descending" } else { "" }}'><button data-do='sort:${if c.key == "trace" { if u.view == 2 { "traffic" } else { "cpu" } } else { c.key }}'>${c.name}</button></th>") }
     out.push("</tr></thead><tbody>")
-    // Bars compare the rows with each other. The floor keeps a quiet machine from looking busy.
-    let most: u64 = s.frame.cores*100
+    // Bars compare the rows with each other.
     let top: u64 = 1
-    for l in s.lines { top = std.num.max(top,l.memory); most = std.num.max(most,l.cpu10) }
+    for l in s.lines { top = std.num.max(top,l.memory) }
     for l in s.lines {
         out.push("<tr data-do='open:${esc(l.id)}'${if u.open == l.id { " class='on'" } else if l.off { " class='off'" } else { "" }}>")
         for c in cols {
             match c.key {
                 "name" => {
-                    out.push("<td><div class='who'><b>${esc(l.name)}</b><small>${esc(l.note)}</small></div></td>")
+                    out.push("<td class='c-name' title='${esc(l.note)}'><b>${esc(l.name)}</b><small>${esc(l.note)}</small></td>")
                 },
-                "cpu" => out.push("<td class='meter'><span style='--v:${scale(l.cpu10,most)};--c:var(--cpu)'></span>${if l.cpu10 == 0 { "<i>·</i>" } else { whole(l.cpu10,s.frame.cores) }}</td>"),
-                "memory" => out.push("<td class='meter'><span style='--v:${scale(l.memory,top)};--c:var(--mem)'></span>${if l.memory == 0 { "<i>·</i>" } else { units(l.memory) }}</td>"),
-                "down" => out.push("<td>${quiet_rate(l.a)}</td>"),
-                "up" => out.push("<td>${quiet_rate(l.b)}</td>"),
-                "traffic" => out.push("<td>${quiet_rate(l.a+l.b)}</td>"),
-                _ => out.push("<td>${if l.n == 0 { "<i>·</i>" } else { "${l.n}" }}</td>"),
+                "pid" => out.push("<td class='c-pid'>${pid_of(l)}</td>"),
+                "user" => out.push("<td class='c-user'>${esc(l.user)}</td>"),
+                // The floor keeps an idle row flat instead of blowing its noise up to full height.
+                "trace" => out.push("<td class='c-trace'>${if u.view == 2 { trend(l.trace,20000,"net") } else { trend(l.trace,200,"cpu") }}</td>"),
+                "cpu" => out.push("<td class='c-cpu'>${if l.cpu10 == 0 { "<i>·</i>" } else { whole(l.cpu10,per(u,s.frame.cores)) }}</td>"),
+                "memory" => out.push("<td class='c-memory meter'><span style='--v:${scale(l.memory,top)};--c:var(--mem)'></span>${if l.memory == 0 { "<i>·</i>" } else { units(l.memory) }}</td>"),
+                "down" => out.push("<td class='c-down'>${quiet_rate(l.a)}</td>"),
+                "up" => out.push("<td class='c-up'>${quiet_rate(l.b)}</td>"),
+                "traffic" => out.push("<td class='c-traffic'>${quiet_rate(l.a+l.b)}</td>"),
+                _ => out.push("<td class='c-count'>${if l.n == 0 { "<i>·</i>" } else { "${l.n}" }}</td>"),
             }
         }
         out.push("</tr>")
@@ -213,8 +256,8 @@ priv fn table_html(u: Ui,s: Scene) -> str {
 }
 priv fn tabs_html(u: Ui,s: Scene) -> str {
     let out = ""
-    let names = ["Processes","Services","Network","Apps"]
-    for i in [0u64,3,1,2] { out.push("<button role='tab' aria-selected='${u.view == i}' data-do='view:$i'>${names[i]}${if u.view == i && s.t != 0 { "<small>${s.total}</small>" } else { "" }}</button>") }
+    let names = ["Processes","Services","Network","Apps","Memory map"]
+    for i in [0u64,3,1,2,4] { out.push("<button role='tab' aria-selected='${u.view == i}' data-do='view:$i'>${names[i]}${if u.view == i && s.t != 0 { "<small>${s.total}</small>" } else { "" }}</button>") }
     out
 }
 
@@ -308,22 +351,9 @@ priv fn side_html(u: Ui,s: Scene,f: Frame,now: Frame) -> str {
     let o = s.open
     if u.open.is_empty() {
         let out = "<header><h2>${if s.findings.is_empty() { "Nothing is slowing this machine down" } else if s.findings[0].level == 1 { "Running fine, with a note" } else { "Something is slowing this machine down" }}</h2></header>"
-        if !s.exact { out.push("<p class='note'>Only the vitals and the apps were kept for this moment. Single processes are kept for the last two minutes.</p>") }
+        if !s.exact { out.push("<p class='note'>Only the vitals and the apps were kept for this moment. Single processes are only kept for the last few minutes.</p>") }
         out.push(findings_html(s))
-        if f.pressure.len() == 5 && s.exact {
-            out.push("<h3>Time spent waiting</h3><p class='note'>How much of the last ten seconds some work could not continue because it needed this.</p>")
-            for w in [("Processor",0u64,"cpu"),("Memory",1,"mem"),("Disk",3,"disk")] { out.push("<div class='wait' style='--v:${scale(f.pressure[w.1],1000)};--c:var(--${w.2})'>${w.0}<span></span><b>${percent(f.pressure[w.1])}</b></div>") }
-            // Linux files a program resting in io_uring under waiting, which reads as a busy disk when nothing is wrong.
-            if f.pressure[3] >= 300 && !f.disks.any({ d => d.busy10 >= 200 }) { out.push("<p class='note'>The disks themselves are idle, so nothing is held up. This usually means a program keeps a request open while it waits for work, which Linux counts too.</p>") }
-        }
-        out.push("<h3>This machine</h3><dl>")
-        if !u.chip.is_empty() { out.push(row("Processor",u.chip)) }
-        for g in now.gpus { out.push(row("Graphics",g.name.replace("NVIDIA GeForce ","").replace("AMD Radeon ","Radeon "))) }
-        out.push(row("Memory",units(f.total)))
-        if !u.os.is_empty() { out.push(row("System",u.os)) }
-        if f.uptime > 0 { out.push(row("Running for",age(f.uptime))) }
-        if f.count > 0 { out.push(row("Processes","${f.count}")) }
-        out.push("</dl>")
+        out.push(overview_html(u,s,f,now))
         return out
     }
     if u.open.starts_with("vital:") {
@@ -346,7 +376,7 @@ priv fn side_html(u: Ui,s: Scene,f: Frame,now: Frame) -> str {
                 if !f.load.is_empty() { let l = words(f.load); if l.len() >= 3 { out.push(row("Load, 1/5/15 min","${l[0]}  ${l[1]}  ${l[2]}")) } }
                 if f.pressure.len() == 5 { out.push(row("Work kept waiting",percent(f.pressure[0]))) }
                 out.push("</dl>")
-                if ready { out.push(list_html("Using it most",o.members,"cpu",f.cores)) }
+                if ready { out.push(list_html("Using it most",o.members,"cpu",per(u,f.cores))) }
             },
             "vital:mem" => {
                 out.push(head_html("Memory","${units(sub(f.total,f.available))} of ${units(f.total)} in use","mem"))
@@ -360,7 +390,7 @@ priv fn side_html(u: Ui,s: Scene,f: Frame,now: Frame) -> str {
                     out.push(row("Waiting to be written",units(f.dirty)))
                     out.push("</dl>")
                 }
-                if ready { out.push(list_html("Using it most",o.members,"memory",f.cores)) }
+                if ready { out.push(list_html("Using it most",o.members,"memory",per(u,f.cores))) }
             },
             "vital:gpu" => {
                 out.push(head_html("Graphics",if f.gpus.is_empty() { if s.exact { "No supported GPU was found" } else { "${dec(metric(f,2))}% busy at this moment" } } else { "" },"gpu"))
@@ -374,14 +404,14 @@ priv fn side_html(u: Ui,s: Scene,f: Frame,now: Frame) -> str {
                     if g.fan > 0 { out.push(row("Fan","${g.fan}%")) }
                     out.push("</dl>")
                 }
-                if ready { out.push(list_html("Video memory by app",o.members,"memory",f.cores)) }
+                if ready { out.push(list_html("Video memory by app",o.members,"memory",per(u,f.cores))) }
             },
             "vital:disk" => {
                 out.push(head_html("Disks","","disk"))
                 for d in f.disks { if !layered(d.name) { out.push(gauge_html(d.name,d.busy10,1000,"${percent(d.busy10)} busy, ${speed(d.first)} read, ${speed(d.second)} written","disk")) } }
                 if !f.mounts.is_empty() { out.push("<h3>Space</h3>") }
                 for m in f.mounts { out.push(gauge_html(m.path,m.used,m.total,"${units(sub(m.total,m.used))} free of ${units(m.total)}","disk")) }
-                if ready { out.push(list_html(if u.at == 0 || s.exact { "Services using them now" } else { "Apps running then" },o.members,if s.exact { "disk" } else { "cpu" },f.cores)) }
+                if ready { out.push(list_html(if u.at == 0 || s.exact { "Services using them now" } else { "Apps running then" },o.members,if s.exact { "disk" } else { "cpu" },per(u,f.cores))) }
             },
             _ => {
                 out.push(head_html("Network","","net"))
@@ -389,7 +419,7 @@ priv fn side_html(u: Ui,s: Scene,f: Frame,now: Frame) -> str {
                     if n.name == "lo" || (n.first+n.second == 0 && layered(n.name)) { continue }
                     out.push("<dl>${row("${esc(n.name)}","↓ ${speed(n.first)}   ↑ ${speed(n.second)}")}</dl>")
                 }
-                if ready { out.push(list_html("Apps moving data",o.members,"traffic",f.cores)) }
+                if ready { out.push(list_html("Apps moving data",o.members,"traffic",per(u,f.cores))) }
                 out.push("<div class='acts'><button data-do='view:2'>All connections</button></div>")
             },
         }
@@ -402,7 +432,7 @@ priv fn side_html(u: Ui,s: Scene,f: Frame,now: Frame) -> str {
     out.push(buttons_html(u,o))
     out.push(trace_html(o.trace,o.secs,kind))
     if !o.facts.is_empty() { out.push("<dl>"); for x in o.facts { out.push(row(x.label,x.value)) }; out.push("</dl>") }
-    out.push(list_html(if u.open.starts_with("pid:") { "Started by it" } else { "Its processes" },o.members,"cpu",f.cores))
+    out.push(list_html(if u.open.starts_with("pid:") { "Started by it" } else { "Its processes" },o.members,"cpu",per(u,f.cores)))
     if !o.links.is_empty() {
         out.push("<h3>Connections</h3><ul class='links'>")
         for l in o.links { out.push("<li><span>${if l.listening { "Listening on ${esc(l.local)}" } else { esc(l.remote) }}</span><b>${if l.listening { "" } else if l.down+l.up > 0 { "↓ ${units(l.down)} ↑ ${units(l.up)}" } else if l.rtt_us > 0 { "${dec(l.rtt_us/100)} ms" } else { "" }}</b></li>") }
@@ -425,13 +455,20 @@ priv fn top_html(u: Ui,level: u64) -> str {
     if !u.owner && u.now != 0 { out.push("<span>${if u.control { "Paired" } else { "View only" }}</span>") }
     out
 }
-priv fn theme_css(i: u64) -> str {
-    let p = shades(i)
+/// Text sizes, in pixels.
+priv fn type_size(u: Ui) -> u64 { match u.size { 0 => 12, 2 => 15, _ => 13 } }
+priv fn theme_css(u: Ui) -> str {
+    let p = shades(u.theme)
     let light = p.bg/65536 > 128
-    ":root{--bg:${css(p.bg)};--raise:${css(p.raise)};--line:${css(p.line)};--dim:${css(mix(p.dim,p.fg,18))};--fg:${css(p.fg)};--cpu:${css(p.cpu)};--mem:${css(p.mem)};--gpu:${css(p.gpu)};--disk:${css(p.disk)};--net:${css(p.net)};--deep:${css(mix(p.bg,0,if light { 5 } else { 35 }))};--panel:${css(mix(p.bg,p.raise,55))};color-scheme:${if light { "light" } else { "dark" }}}"
+    let out = ":root{--fs:${type_size(u)}px;--row:${if u.tight { 0u64 } else { 3 }}px;--bg:${css(p.bg)};--raise:${css(p.raise)};--line:${css(p.line)};--dim:${css(mix(p.dim,p.fg,18))};--fg:${css(p.fg)};--cpu:${css(p.cpu)};--mem:${css(p.mem)};--gpu:${css(p.gpu)};--disk:${css(p.disk)};--net:${css(p.net)};--deep:${css(mix(p.bg,0,if light { 5 } else { 35 }))};--panel:${css(mix(p.bg,p.raise,55))};color-scheme:${if light { "light" } else { "dark" }}}"
+    // Without the column, details still appear when something is opened.
+    if !u.side && u.open.is_empty() { out.push("main{grid-template-columns:minmax(0,1fr)!important}#side{display:none}") }
+    out
 }
-priv fn theme_list(u: Ui) -> str {
-    let out = ""
+priv fn choice(label: str,on: bool,act: str) -> str { "<button data-do='$act' aria-pressed='$on'>$label</button>" }
+priv fn option_html(label: str,note: str,buttons: str) -> str { "<div class='option'><p>$label${if note.is_empty() { "" } else { "<small>$note</small>" }}</p><div>$buttons</div></div>" }
+priv fn settings_html(u: Ui) -> str {
+    let out = "<h3>Theme</h3><div class='themes'>"
     let names = builtin()
     for i in 0..names.len() {
         let p = shades(i)
@@ -439,6 +476,24 @@ priv fn theme_list(u: Ui) -> str {
         for k in 0..5 { out.push("<i style='background:${css(hue(p,k))}'></i>") }
         out.push("</span></button>")
     }
+    out.push("</div><h3>This browser</h3>")
+    out.push(option_html("Text","","${choice("Small",u.size == 0,"set:size:0")}${choice("Normal",u.size == 1,"set:size:1")}${choice("Large",u.size == 2,"set:size:2")}"))
+    out.push(option_html("Rows","","${choice("Roomy",!u.tight,"set:tight:0")}${choice("Tight",u.tight,"set:tight:1")}"))
+    out.push(option_html("100% CPU means","","${choice("Whole machine",!u.one,"set:one:0")}${choice("One core",u.one,"set:one:1")}"))
+    out.push(option_html("Machine column","","${choice("Shown",u.side,"set:side:1")}${choice("Hidden",!u.side,"set:side:0")}"))
+    let toggles = ""
+    for c in columns_of(0) { if c.key != "name" { toggles.push(choice(c.name,!words(u.off).contains(c.key),"set:column:${c.key}")) } }
+    out.push(option_html("Process columns","Shown when there is room",toggles))
+    if u.control {
+        out.push("<h3>Recording</h3>")
+        let rates = ""
+        for n in speeds() { rates.push(choice(if n < 1000 { "$n ms" } else { "${n/1000} s" },u.ms == n,"do:interval:$n")) }
+        out.push(option_html("Update every","Faster uses more processor",rates))
+        let kept = ""
+        for n in spans() { kept.push(choice("$n h",u.hours == n,"do:hours:$n")) }
+        out.push(option_html("Keep history for","Shortening drops what is older",kept))
+    }
+    out.push("<h3>Keys</h3><p class='keys'><span><b>/</b> search</span><span><b>← →</b> step through time</span><span><b>space</b> pause, or go live</span><span><b>esc</b> close</span><span><b>right-click</b> act on a process</span></p>")
     out
 }
 priv fn change_text(now: u64,was: u64,small: u64) -> str {
@@ -448,7 +503,7 @@ priv fn change_text(now: u64,was: u64,small: u64) -> str {
 priv fn range_html(u: Ui,r: RangeReport,f: Frame) -> str {
     if u.sel_a == 0 { return "" }
     if r.from != u.sel_a || r.average.len() < LANES { return "<p class='note'>Adding it up…</p>" }
-    let cores = std.num.max(1,f.cores)
+    let cores = std.num.max(1,per(u,f.cores))
     // Nothing can be new or higher than before when nothing was recorded before.
     let known = sub(r.from,r.to-r.from) >= u.first
     let out = "<header><h2>Who was responsible</h2><p><time data-t='${r.from}'></time> to <time data-t='${r.to}'></time>, ${if r.to-r.from < 10000 { "${dec((r.to-r.from)/100)} s" } else { age((r.to-r.from)/1000) }}${if known { ". Compared with the same length just before." } else { "" }}</p><button data-do='fill'>Zoom to it</button><button class='x' data-do='unselect' aria-label='Close'>×</button></header><div class='sums'>"
@@ -480,5 +535,5 @@ priv fn windows_html(u: Ui) -> str {
 }
 priv fn enc(t: str) -> str { let out = ""; for i in 0..t.len() { let b = t.byte(i); if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { out.push(t[i..i+1]) } else { out.push("%${std.text.fmt_hex_u64(b.to_u64(),2)}") } }; out }
 /// What the page should ask the server for to draw this state.
-priv fn scene_url(u: Ui) -> str { "/scene?t=${u.at}&view=${u.view}&sort=${u.sort}&q=${enc(u.query)}&open=${enc(u.open)}&limit=100" }
+priv fn scene_url(u: Ui) -> str { "/scene?t=${u.at}&view=${u.view}&sort=${if u.view == 4 { "memory" } else { u.sort }}&q=${enc(u.query)}&open=${enc(u.open)}&limit=${if u.view == 4 { 500u64 } else { 100 }}" }
 priv fn range_url(u: Ui) -> str { if u.sel_a == 0 { "" } else { "/range?from=${u.sel_a}&to=${u.sel_b}" } }

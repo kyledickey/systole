@@ -449,7 +449,7 @@ test "names from other programs cannot become markup" {
     let bad = "<img src=x onerror='a'>&\""
     let u = Ui { open: "app:$bad", at: 0 }
     let s = Scene { t: 1, lines: [Line { id: "app:$bad", name: bad.clone(), note: bad.clone() }], open: Open { id: "app:$bad", title: bad.clone(), note: bad.clone(), logs: [bad.clone()], facts: [fact("x",bad)], buttons: ["end"] } }
-    for t in [table_html(u,s),side_html(u,s,Frame {},Frame {}),vitals_html(u,s,Frame {},Frame {})] { assert !t.contains("<img") && !t.contains("onerror='") }
+    for t in [table_html(u,s),side_html(u,s,Frame {},Frame {}),vitals_html(u,s,Frame {},Frame {}),map_html(u,Scene { lines: [Line { id: "pid:1:$bad", name: bad.clone(), note: bad.clone(), memory: 5 }] }),overview_html(u,Scene { apps: [Cell { name: bad.clone(), memory: 5 }] },Frame { total: 9, disks: [Counter { name: bad.clone(), a: 0, b: 0 }], networks: [Counter { name: bad.clone(), a: 0, b: 0 }], sensors: ["$bad|1"], gpus: [Gpu { name: bad.clone() }] },Frame {}),tip_html(RangeReport { from: 0, to: 9, apps: [Share { app: bad.clone(), cpu10: 5 }] },0,1)] { assert !t.contains("<img") && !t.contains("onerror='") }
 }
 test "requests are read whole, and doubtful ones refused" {
     let read_it: fn(str) -> (Request,u64) = { t => parse_request(std.bytes.Bytes.from_vec(std.bytes.of_str(t))) }
@@ -482,4 +482,63 @@ test "older moments keep every lane the machine has" {
     let count: fn(Frame) -> u64 = { now => vitals_html(Ui { at: 5 },Scene { exact: false },Frame { vitals: [100,200,0,4000000,0] },now).split("<button").len()-1 }
     assert count(Frame { gpus: [Gpu { name: "g" }] }) == 5 && count(Frame {}) == 4
     assert !vitals_html(Ui { at: 5 },Scene { exact: false },old,Frame {}).contains("read,")
+}
+test "memory map tiles fill the space in proportion" {
+    let sizes: Vec<u64> = [50,25,12,8,4,1]
+    let v = tiles(sizes,10.0,20.0,400.0,200.0)
+    assert v.len() == 6
+    for i in 0..6 {
+        let a = v[i]
+        assert std.f64.abs(a.w*a.h-sizes[i].to_f64()*800.0) < 0.5
+        assert a.x > 9.99 && a.y > 19.99 && a.x+a.w < 410.01 && a.y+a.h < 220.01
+        for j in 0..i { let b = v[j]; assert a.x+a.w < b.x+0.01 || b.x+b.w < a.x+0.01 || a.y+a.h < b.y+0.01 || b.y+b.h < a.y+0.01 }
+    }
+    assert tiles([],0.0,0.0,10.0,10.0).is_empty() && tiles([0,0],0.0,0.0,10.0,10.0).len() == 2
+}
+test "rows and cores carry their last minute, one value a second" {
+    let v = Server { a: Archive {}, s: State {}, w: Watch {}, port: 1 }
+    for i in 0u64..320 {
+        v.stamps.push(1000000+i*250)
+        v.frames.push(Frame { cpu: [Counter { name: "cpu", a: 0, b: 0 },Counter { name: "cpu0", a: 0, b: 0, first: if i%4 < 2 { 100 } else { 300 } }], tasks: [Task { pid: 7, start: 3, name: "x", rss: 1, ticks: 0, load10: if i == 319 { 40 } else { 10 } }] })
+    }
+    let s = Scene { lines: [Line { id: "pid:7:3", name: "x" }] }
+    trace_lines(v,319,0,mut s)
+    let n = s.lines[0].trace.len()
+    assert n == 60 && s.cores.len() == 1 && s.cores[0].len() == 60
+    assert s.lines[0].trace[0] == 10 && s.lines[0].trace[59] == 40 && s.cores[0][30] == 200
+    // A pid that was used by another process before is not its history.
+    let other = Scene { lines: [Line { id: "pid:7:4", name: "x" }] }
+    trace_lines(v,319,0,mut other)
+    assert !other.lines[0].trace.any({ x => x > 0 })
+}
+test "a service reading between whole seconds still reaches its line" {
+    let v = Server { a: Archive {}, s: State {}, w: Watch {}, port: 1 }
+    for i in 0u64..80 {
+        v.stamps.push(1000000+i*250)
+        // Read once, two samples before the second ends.
+        v.frames.push(Frame { units: if i%8 == 1 { [Unit { id: "a", name: "a", kind: "service", cpu10: i }] } else { [] } })
+    }
+    let s = Scene { lines: [Line { id: "unit:a", name: "a" }] }
+    trace_lines(v,79,1,mut s)
+    assert s.lines[0].trace.len() == 20 && s.lines[0].trace[0] == 1 && s.lines[0].trace[19] == 73
+}
+test "slow sampling still draws a minute as a minute" {
+    let v = Server { a: Archive {}, s: State {}, w: Watch {}, port: 1 }
+    for i in 0u64..40 { v.stamps.push(1000000+i*2000); v.frames.push(Frame { cpu: [Counter { name: "cpu", a: 0, b: 0 },Counter { name: "cpu0", a: 0, b: 0, first: i }] }) }
+    let s = Scene {}
+    trace_lines(v,39,0,mut s)
+    assert s.cores[0].len() == 59 && s.cores[0][58] == 39 && s.cores[0][57] == 38
+}
+test "settings change only what they name" {
+    let u = Ui { control: true, at: 5, now: 9 }
+    u = step(move u,"set:column:pid").ui
+    u = step(move u,"set:column:user").ui
+    assert u.off == "pid user" && !table_html(u,Scene {}).contains("PID") && table_html(u,Scene {}).contains("CPU")
+    u = step(move u,"set:column:pid").ui
+    assert u.off == "user"
+    u = step(move u,"set:one:1").ui
+    assert per(u,16) == 1 && begin(Hello {},u).one
+    assert step(u.clone(),"do:interval:500").post == .Some(Order { what: "interval", id: "500" })
+    assert step(Ui {},"do:interval:500").post == .None
+    assert settings_html(u).contains("do:hours:24") && !settings_html(Ui {}).contains("do:hours")
 }

@@ -6,7 +6,7 @@ priv fn bare(f: Frame) -> Frame {
         seq: f.seq, count: f.count, uptime: f.uptime, load: f.load.clone(), running: f.running, cached: f.cached, dirty: f.dirty, shared: f.shared,
         vitals: f.vitals.clone(), modes: f.modes.clone(), gpus: f.gpus.clone(), mounts: f.mounts.clone(), clocks: f.clocks.clone(), cpu_temp10: f.cpu_temp10,
         time_ns: f.time_ns, elapsed_ns: f.elapsed_ns, cost_us: f.cost_us, total: f.total, available: f.available, swap: f.swap, swap_free: f.swap_free,
-        cpu: f.cpu.clone(), disks: f.disks.clone(), networks: f.networks.clone(), monitor_pid: f.monitor_pid, pressure: f.pressure.clone(), hz: f.hz, cores: f.cores,
+        cpu: f.cpu.clone(), disks: f.disks.clone(), networks: f.networks.clone(), monitor_pid: f.monitor_pid, pressure: f.pressure.clone(), sensors: f.sensors.clone(), hz: f.hz, cores: f.cores,
     }
 }
 priv fn cells_of(f: Frame,s: State) -> Vec<Cell> {
@@ -46,12 +46,62 @@ priv fn share_cell(x: Share) -> Cell { Cell { name: x.app.clone(), cpu10: x.cpu1
 priv fn entry_line(e: Entry,kind: str) -> Line {
     Line { id: "$kind:${e.id}", name: e.name.clone(), note: e.note.clone(), cpu10: e.cpu, memory: e.memory, a: e.a, b: e.b, n: e.n, off: e.off }
 }
+priv fn pid_of(l: Line) -> u64 { let p = l.id.split(":"); if p.len() == 3 { num(p[1]) } else { 0 } }
+/// The last minute of every row, and of every core, ending at the frame `pos`.
+priv fn trace_lines(v: Server,pos: u64,view: u64,mut out: Scene) {
+    let start = pos
+    while start > 0 && v.stamps[start-1]+60000 > v.stamps[pos] { start -= 1 }
+    let by_pid: Map<u64,u64> = Map.new()
+    let by_name: Map<str,u64> = Map.new()
+    for i in 0..out.lines.len() {
+        let p = out.lines[i].id.split(":")
+        if view == 0 && p.len() == 3 { let _ = by_pid.insert(num(p[1]),i) } else { let _ = by_name.insert(out.lines[i].id.clone(),i) }
+    }
+    let n: u64 = 0
+    let sums: Vec<u64> = []
+    let units = Vec.filled<u64>(out.lines.len(),0)
+    let filed: u64 = 0
+    for j in start..=pos {
+        let f = v.frames[j]
+        if sums.len()+1 < f.cpu.len() { sums = Vec.filled<u64>(f.cpu.len()-1,0) }
+        for k in 1..f.cpu.len() { sums[k-1] += f.cpu[k].first }
+        n += 1
+        // Services are read every other second, and only the sample that read them keeps them.
+        if view == 1 { for u in f.units { if by_name.lookup("unit:${u.id}") is .Some(i) { units[i] = u.cpu10 } } }
+        // One value for each whole second, so the lines do not shimmer.
+        let second = v.stamps[j]/1000
+        if j < pos && second == v.stamps[j+1]/1000 { continue }
+        if out.cores.len() < sums.len() { out.cores = []; for k in 0..sums.len() { out.cores.push([]) } }
+        // Seconds without a sample, when sampling is slower than that, hold the value before them.
+        if filed != 0 {
+            for _ in filed+1..second {
+                for l in mut out.lines { let was = l.trace[l.trace.len()-1]; l.trace.push(was) }
+                for c in mut out.cores { let was = c[c.len()-1]; c.push(was) }
+            }
+        }
+        filed = second
+        for k in 0..sums.len() { out.cores[k].push(sums[k]/n); sums[k] = 0 }
+        n = 0
+        for i in 0..out.lines.len() { out.lines[i].trace.push(units[i]) }
+        if view == 1 { continue }
+        for t in f.tasks {
+            let value = if view == 2 { t.down+t.up } else { t.load10 }
+            if value == 0 { continue }
+            let i = if view == 0 { by_pid.lookup(t.pid) ?? NONE } else { by_name.lookup("app:${app_name(info_name(v.s,t))}") ?? NONE }
+            if i == NONE || (view == 0 && !out.lines[i].id.ends_with(":${t.start}")) { continue }
+            let at = out.lines[i].trace.len()-1
+            out.lines[i].trace[at] += value
+        }
+    }
+}
 priv fn sort_lines(mut v: Vec<Line>,key: str) {
     match key {
         "memory" => v.sort_by { a,b => b.memory.cmp(a.memory) },
         "down" => v.sort_by { a,b => b.a.cmp(a.a) },
         "up" => v.sort_by { a,b => b.b.cmp(a.b) },
         "count" => v.sort_by { a,b => b.n.cmp(a.n) },
+        "user" => v.sort_by { a,b => if a.user != b.user { a.user.cmp(b.user) } else { b.cpu10.cmp(a.cpu10) } },
+        "pid" => v.sort_by { a,b => pid_of(a).cmp(pid_of(b)) },
         "name" => v.sort_by { a,b => std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name)) },
         "traffic" => v.sort_by { a,b => (b.a+b.b).cmp(a.a+a.b) },
         _ => v.sort_by { a,b => if a.cpu10 != b.cpu10 { b.cpu10.cmp(a.cpu10) } else { b.memory.cmp(a.memory) } },
@@ -62,7 +112,9 @@ priv fn sort_lines(mut v: Vec<Line>,key: str) {
 priv fn scene(mut v: Server,query: Map<str,str>,control: bool) -> Scene needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     let asked = num(query.lookup("t") ?? "")
     let text = std.text.ascii_lower_str(query.lookup("q") ?? "")
-    let view = num(query.lookup("view") ?? "")
+    // The memory map is the process list drawn another way.
+    let map = num(query.lookup("view") ?? "") == 4
+    let view = if map { 0 } else { num(query.lookup("view") ?? "") }
     let sort = query.lookup("sort") ?? "cpu"
     let open = query.lookup("open") ?? ""
     let limit = std.num.min(500,num(query.lookup("limit") ?? "100"))
@@ -82,6 +134,10 @@ priv fn scene(mut v: Server,query: Map<str,str>,control: bool) -> Scene needs { 
     let f = v.frames[pos]
     cells.sort_by { a,b => weight(b,f).cmp(weight(a,f)) }
 
+    let large = cells.clone()
+    large.sort_by { a,b => b.memory.cmp(a.memory) }
+    large.truncate(std.num.min(6,large.len()))
+    out.apps = move large
     v.s.pos = pos
     v.s.sort = 0
     v.s.group = false
@@ -106,6 +162,7 @@ priv fn scene(mut v: Server,query: Map<str,str>,control: bool) -> Scene needs { 
     sort_lines(mut out.lines,sort)
     out.total = out.lines.len()
     out.lines.truncate(std.num.min(limit,out.lines.len()))
+    trace_lines(v,pos,if map { 9 } else { view },mut out)
     v.s.query = ""
     if !open.is_empty() { out.open = opened(mut v,open,cells,live && control,live) }
     out
@@ -117,9 +174,12 @@ priv fn older(v: Server,t: u64,text: str,sort: str,open: str) -> Scene {
     let f = Frame { vitals: move levels, total: now.total, cores: now.cores }
     f.available = sub(now.total,(now.total.to_f64()*metric(f,1).to_f64()/1000.0).to_u64())
     let out = Scene { t: when, exact: false, condition: condition(f), frame: move f }
-    for x in apps_then(v.a,when) {
+    let then = apps_then(v.a,when)
+    then.sort_by { a,b => b.memory.cmp(a.memory) }
+    for x in then {
         let c = share_cell(x)
         if text.is_empty() || std.text.ascii_lower_str(c.name).contains(text) { out.lines.push(cell_line(c)) }
+        if out.apps.len() < 6 { out.apps.push(Cell { name: c.name.clone(), memory: c.memory }) }
         if "app:${c.name}" == open { out.open = Open { id: open.clone(), title: c.name.clone(), facts: [fact("Processor",cores_text(c.cpu10)),fact("Memory",units(c.memory))] } }
     }
     if out.open.id.is_empty() && !open.is_empty() {
@@ -271,6 +331,18 @@ priv fn obey(mut v: Server,o: Order) -> Answer needs { std.sys.Fs, std.os.Libc, 
         let said = if v.s.notice.is_empty() { "That process cannot be changed" } else { v.s.notice.clone() }
         return Answer { ok: said.starts_with("Done") || said.contains("now runs") || said == "Request sent", said: match o.what { "end" => said.replace("was signalled","was asked to exit"), "force" => said.replace("was signalled","was killed"), "pause" => said.replace("was signalled","is paused"), "resume" => said.replace("was signalled","is running again"), _ => said.clone() } }
     }
+    // How often to look and how much to keep belong to the server, so every open page follows.
+    if o.what == "interval" {
+        if !speeds().contains(num(o.id)) { return Answer { ok: false, said: "Unknown setting" } }
+        v.s.ms = num(o.id)
+        return keep_settings(v,"Updating ${if v.s.ms < 1000 { "every ${v.s.ms} ms" } else if v.s.ms == 1000 { "every second" } else { "every ${v.s.ms/1000} seconds" }}")
+    }
+    if o.what == "hours" {
+        if !spans().contains(num(o.id)) { return Answer { ok: false, said: "Unknown setting" } }
+        v.a.keep = num(o.id)*60
+        while v.a.minutes.len() > v.a.keep { let _ = v.a.minutes.try_remove(0) }
+        return keep_settings(v,"Keeping ${o.id} ${if o.id == "1" { "hour" } else { "hours" }} of history")
+    }
     if o.id.starts_with("unit:") && (o.what == "start" || o.what == "stop" || o.what == "restart") {
         v.s.view = 1
         v.s.row = o.id[5..o.id.len()].clone()
@@ -280,4 +352,14 @@ priv fn obey(mut v: Server,o: Order) -> Answer needs { std.sys.Fs, std.os.Libc, 
         return Answer { ok: said.starts_with("Sto") || said.starts_with("Star") || said.starts_with("Restart"), said: move said }
     }
     Answer { ok: false, said: "Unknown request" }
+}
+priv fn speeds() -> Vec<u64> { [100,250,500,1000,2000] }
+priv fn spans() -> Vec<u64> { [1,6,24,72] }
+/// Apart from ~/.systole.conf, because the terminal app rewrites that one as a whole.
+priv fn keep_settings(v: Server,said: str) -> Answer needs { std.sys.Fs } {
+    if !v.path.is_empty() {
+        let text = "interval=${v.s.ms}\nhours=${v.a.keep/60}\n"
+        if (try std.sys.Fs.write_atomic(v.path,std.bytes.of_str(text).view_of())).is_err() { return Answer { ok: true, said: "$said until systole stops. ${v.path} could not be saved" } }
+    }
+    Answer { ok: true, said: said.clone() }
 }

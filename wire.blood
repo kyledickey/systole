@@ -20,6 +20,9 @@ pub struct Beat {
     /// The oldest moment still in history.
     pub first: u64 = 0
     pub level: u64 = 0
+    /// Milliseconds between samples, and hours of history kept.
+    pub ms: u64 = 250
+    pub hours: u64 = 6
     pub frame: Frame = Frame {}
 }
 /// Every process of one app together.
@@ -47,6 +50,8 @@ pub struct Line {
     pub b: u64 = 0
     pub n: u64 = 0
     pub off: bool = false
+    /// The last minute, one value a second: processor use, or traffic in the network list.
+    pub trace: Vec<u64> = []
 }
 @derive(std.Json)
 pub struct Fact {
@@ -77,6 +82,10 @@ pub struct Scene {
     /// False when only vitals and apps were kept.
     pub exact: bool = true
     pub frame: Frame = Frame {}
+    /// The largest apps by memory.
+    pub apps: Vec<Cell> = []
+    /// The last minute of each core, one average a second.
+    pub cores: Vec<Vec<u64>> = []
     pub lines: Vec<Line> = []
     pub total: u64 = 0
     pub findings: Vec<Finding> = []

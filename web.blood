@@ -41,10 +41,10 @@ priv fn ui_in(b: [u8]) -> Ui { if b.len == 0 { return Ui { theme: NONE } }; std.
         ("@ui",std.json.encode(u)),
         ("@scene",scene_url(u)),
         ("@range",range_url(u)),
-        ("@theme",theme_css(u.theme)),
+        ("@theme",theme_css(u)),
         ("host","${esc(u.host)}<small>${esc(u.os)}</small>"),
         ("state",top_html(u,level)),
-        ("themes",theme_list(u)),
+        ("settings",settings_html(u)),
         ("vitals",vitals_html(u,s,f,live)),
         ("side",side_html(u,s,f,live)),
         ("windows",windows_html(u)),
@@ -55,6 +55,10 @@ priv fn ui_in(b: [u8]) -> Ui { if b.len == 0 { return Ui { theme: NONE } }; std.
     let text = ""
     for p in parts { text.push("${p.0}\x1f${p.1}\x1e") }
     hand_over(text,mut out)
+}
+@export("web_tip") pub fn web_tip(range: [u8],lane: u32,cores: u32,mut out: [u8]) -> u32 {
+    let r = std.json.decode_bytes<RangeReport>(range) ?? return 0
+    hand_over(tip_html(r,lane.to_u64(),cores.to_u64()),mut out)
 }
 /// The timeline. `view` is from, to, pointer, drag start, drag end, then the shown moment and the chosen range.
 @export("web_chart") pub fn web_chart(rows: [f32],base: f64,view: [f64],w: f32,h: f32,theme: u32,zone: i32,gpu: u32,mut out: [f32],mut words: [u8]) -> u32 {
