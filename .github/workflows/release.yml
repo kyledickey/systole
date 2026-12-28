@@ -32,7 +32,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates clang-16 curl git lld-16
           ln -s /usr/bin/clang-16 /usr/local/bin/clang
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-blood
       - name: The tag matches the program
         if: github.ref_type == 'tag'
@@ -50,7 +50,7 @@ jobs:
           mkdir "$name"
           cp systole LICENSE README.md example.conf "$name/"
           tar czf "$name.tar.gz" "$name"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: systole-${{ matrix.target }}
           path: systole-*.tar.gz
@@ -63,8 +63,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v5
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

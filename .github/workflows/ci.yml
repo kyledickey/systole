@@ -24,7 +24,7 @@ jobs:
           - { arch: x86_64, runner: ubuntu-24.04 }
           - { arch: arm64, runner: ubuntu-24.04-arm }
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-blood
       - name: Check, lint and test
         run: |
@@ -48,12 +48,19 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-blood
       - run: blood test
       - run: blood build -o systole
       - name: Read this machine
         run: |
+          sysctl hw.logicalcpu hw.tbfrequency
+          yes > /dev/null &
+          sleep 1
           ./systole status
           ./systole top --limit 5
+          top -l 2 -n 5 -o cpu -stats pid,cpu,mem,threads,command | tail -6
+          # The busy process must read as about one whole core.
+          ./systole top yes --json | python3 -c 'import json, sys; t = json.load(sys.stdin); print(t); assert 50 < t[0]["cpu_percent"] <= 110'
+          kill %1
           ./systole doctor
