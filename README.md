@@ -91,19 +91,25 @@ a second. Mounts and slower sensors refresh every five seconds.
 `systole serve` opens a page in your browser, drawn by the same Blood code
 compiled to WebAssembly.
 
-- **Readings.** Processor, memory, GPU, disk and network sit beside their own lane
-  of the timeline. Click one for its cores, temperatures, volumes and main users.
-- **Deep timeline.** Six hours by default, zooming from all of it to single
-  samples. Click to go back to a moment. Drag across a stretch to see which apps
-  were responsible, compared with the same length just before.
-- **Apps, processes, services and network**, with search, logs and controls.
+- **Timeline.** Six hours by default, zooming from all of it to single samples.
+  Point at a moment to see which apps were behind it, click to go back to it, or
+  drag across a stretch to add it up and compare it with the same length just before.
+- **The whole machine at once.** Every core over the last minute, what fills memory,
+  GPUs, disks and volumes, network interfaces, waiting time and sensors. Click a
+  heading for more.
+- **Processes, apps, services and network.** Each row has its last minute. Search,
+  sort, open for details, logs and controls, or right-click a process to act on it.
+- **Memory map.** Every process as a block as large as its memory. Red means busy.
+- **Settings.** Themes, text size, row height, columns, what 100% CPU means, how often
+  to sample and how much history to keep. The last two belong to the server, apply to
+  every open page, and are saved in `~/.systole-web.conf`. The rest stay in the browser.
 
 The page is set in Berkeley Mono where it is installed and the system's monospace font
 elsewhere. The font is licensed, so systole neither includes nor sends it.
 
-Processes and connections are kept for two minutes. Before that, history holds the
-vitals at full resolution and the main apps once a second. All of it is in memory and
-ends with the command.
+Single processes and connections go back 480 samples, which is two minutes at the
+default rate. Before that, history holds the vitals at full resolution and the main
+apps once a second. All of it is in memory and ends with the command.
 
 Only this computer can connect, using the key in the printed link. To let others in:
 
