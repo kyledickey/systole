@@ -7,3 +7,4 @@
 *.o
 *.obj
 /systole
+/film/systole*.mp4

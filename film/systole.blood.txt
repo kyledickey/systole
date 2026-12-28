@@ -1,0 +1,625 @@
+/// The systole launch film. Five vitals, one heart, 27 seconds at 120 BPM.
+/// Everything is timed in beats: b = seconds * 2.
+namespace bloodshot.systole
+
+priv const DIR: str = "target/launch/"
+priv const SERIF: u8 = 16u8
+priv const MONO: u8 = 17u8
+priv const END: f32 = 54.0
+priv const TAU: f32 = 6.2831853
+
+priv fn rgb(r: u8, g: u8, b: u8) -> ui.Color { ui.Color.srgb(r, g, b, 1.0) }
+priv fn red() -> ui.Color { rgb(255u8, 52u8, 58u8) }
+priv fn cream() -> ui.Color { rgb(255u8, 226u8, 214u8) }
+priv fn ground() -> ui.Color { rgb(7u8, 4u8, 6u8) }
+/// CPU, memory, GPU, disk, network, in the colours the app gives them.
+priv fn vital(i: u64) -> ui.Color {
+    match i {
+        0 => red()
+        1 => rgb(255u8, 158u8, 72u8)
+        2 => rgb(176u8, 132u8, 255u8)
+        3 => rgb(66u8, 214u8, 184u8)
+        _ => rgb(84u8, 156u8, 255u8)
+    }
+}
+
+priv fn hash(n: f32) -> f32 {
+    let s = std.f32.sin(n * 12.9898 + 4.1414) * 43758.547
+    s - std.f32.floor(s)
+}
+priv fn smooth(a: f32, b: f32, x: f32) -> f32 {
+    let u = ui.clamp01((x - a) / (b - a))
+    u * u * (3.0 - 2.0 * u)
+}
+priv fn lerp(a: f32, b: f32, u: f32) -> f32 { a + (b - a) * u }
+/// `u` in beats held for four frames, for counters.
+priv fn held(u: f32) -> f32 { std.f32.floor(u * 7.5 + 0.02) / 7.5 }
+/// Lands fast, settles softly. `x` in beats.
+priv fn snap(x: f32, over: f32) -> f32 { bloodshot.type_spring(x, over, 0.82) }
+priv fn soft(x: f32, over: f32) -> f32 { bloodshot.type_spring(x, over, 1.0) }
+
+/// One heartbeat, lub then dub. `x` in beats since the lub.
+priv fn beat(x: f32) -> f32 {
+    bloodshot.impact_push(x, 0.7) + 0.55 * bloodshot.impact_push(x - 0.5, 0.6)
+}
+priv fn bump(x: f32, c: f32, w: f32) -> f32 { std.f32.exp(-(x - c) * (x - c) / (w * w)) }
+/// The trace a heartbeat leaves, x from -1 to 1. Up is positive.
+priv fn trace(x: f32) -> f32 {
+    0.16 * bump(x, -0.55, 0.13) - 0.20 * bump(x, -0.13, 0.06) + bump(x, 0.0, 0.075)
+        - 0.34 * bump(x, 0.15, 0.07) + 0.24 * bump(x, 0.55, 0.16)
+}
+
+priv fn box(mut st: bloodshot.Stage, x: f32, y: f32, w: f32, h: f32, ink: ui.Color, a: f32) {
+    if w <= 0.01 || h <= 0.01 || a <= 0.003 { return }
+    let al = ui.clamp01(a)
+    st.tri(ui.engine.tri_solid(x, y, x + w, y, x + w, y + h, ink, al, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_CA))
+    st.tri(ui.engine.tri_solid(x, y, x + w, y + h, x, y + h, ink, al, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_AB))
+}
+priv fn shade(mut st: bloodshot.Stage, y0: f32, y1: f32, a0: f32, a1: f32) {
+    let g = ground()
+    let c0 = ui.Color { r: g.r, g: g.g, b: g.b, a: a0 }
+    let c1 = ui.Color { r: g.r, g: g.g, b: g.b, a: a1 }
+    st.fill_quad_gradient(
+        ui.canvas.Pt { x: 0.0, y: y0 }, ui.canvas.Pt { x: 960.0, y: y0 },
+        ui.canvas.Pt { x: 960.0, y: y1 }, ui.canvas.Pt { x: 0.0, y: y1 }, c0, c0, c1, c1, 1.0,
+    )
+}
+
+/// The mark on a 24 unit square: five bars, one per vital.
+priv fn bar_top(i: u64) -> f32 { match i { 0 => 5.2, 1 => 2.4, 2 => 5.8, 3 => 2.4, _ => 5.2 } }
+priv fn bar_low(i: u64) -> f32 { match i { 0 => 13.2, 1 => 18.0, 2 => 22.0, 3 => 18.0, _ => 13.2 } }
+priv fn heart_bar(mut st: bloodshot.Stage, i: u64, cx: f32, cy: f32, size: f32, dy: f32, grow: f32, ink: ui.Color, a: f32) {
+    let s = size / 24.0
+    let x = cx + (i.to_f32() - 2.0) * 4.7 * s - 1.95 * s
+    let mid = (bar_top(i) + bar_low(i)) * 0.5 - 12.2
+    let h = (bar_low(i) - bar_top(i)) * grow
+    box(mut st, x, cy + (mid - h * 0.5) * s + dy, 3.9 * s, h * s, ink, a)
+}
+
+pub struct Words {
+    priv your: bloodshot.DisplayLine
+    priv has: bloodshot.DisplayLine
+    priv pulse: bloodshot.DisplayLine
+    priv vitals: Vec<bloodshot.DisplayLine>
+    priv digits: bloodshot.DisplayLine
+    priv screen: bloodshot.DisplayLine
+    priv why: bloodshot.DisplayLine
+    priv slow: bloodshot.DisplayLine
+    priv places: Vec<bloodshot.DisplayLine>
+    priv in_your: bloodshot.DisplayLine
+    priv one: bloodshot.DisplayLine
+    priv no: bloodshot.DisplayLine
+    priv root: bloodshot.DisplayLine
+    priv name: bloodshot.DisplayLine
+    priv mono: bloodshot.FaceTable
+    priv tui: bloodshot.VideoPlate
+}
+
+/// Draws `text` one glyph at a time from the shaped digit line, right edge at `x`.
+priv const DIGITS: str = "0123456789.%°CGMKB/s"
+priv fn number(w: Words, mut st: bloodshot.Stage, text: str, x: f32, y: f32, scale: f32, ink: ui.Color, a: f32) {
+    let pen = x
+    let cells: Vec<u64> = []
+    let p: u64 = 0
+    while p < text.len() {
+        let q = text.next_grapheme(p)
+        let at: u64 = 0
+        let k: u64 = 0
+        while at < DIGITS.len() {
+            let next = DIGITS.next_grapheme(at)
+            if DIGITS[at..next] == text[p..q] { break }
+            at = next
+            k += 1
+        }
+        cells.push(k)
+        p = q
+    }
+    let ux = w.digits.up * w.digits.face.squeeze * scale
+    let i = cells.len()
+    while i > 0 {
+        i -= 1
+        let k = cells[i]
+        // Figures share one width, so a rolling number holds still.
+        let adv = w.digits.layout.clusters[if k < 10 { 0 } else { k }].advance * ux
+        w.digits.draw_glyph(mut st, k, bloodshot.DisplaySpot { x: pen - adv * 0.5, y, scale, ink, alpha: a }, bloodshot.GlyphPose {})
+        pen -= adv
+    }
+}
+
+priv fn mask(mut st: bloodshot.Stage, x: f32, y: f32, w: f32, h: f32) {
+    let k = st.output.scale.factor().to_f32()
+    st.layer_effect(bloodshot.gpu.LayerEffect.mask(bloodshot.gpu.Mask {
+        shape: .RoundedBox, center_x_px: (x + w * 0.5) * k, center_y_px: (y + h * 0.5) * k
+        half_width_px: w * 0.5 * k, half_height_px: h * 0.5 * k, feather_px: 1.0
+    }))
+}
+
+// ---- 1. A pulse -------------------------------------------------------------------------------
+
+priv fn pulse(w: Words, b: f32, mut st: bloodshot.Stage) {
+    let out = smooth(7.55, 8.0, b)
+    let n: u64 = 96
+    // The trace: a row of bars that a heartbeat travels through.
+    for i in 0..n {
+        let u = (i.to_f32() + 0.5) / n.to_f32()
+        let h: f32 = 0.0
+        for k in 0u64..4u64 {
+            let at = b - k.to_f32() * 2.0
+            if at < 0.0 || at > 2.2 { continue }
+            let head = at * 0.86
+            let amp = 40.0 + 34.0 * k.to_f32()
+            h += trace((u - head) * 7.0) * amp * smooth(0.0, 0.1, at)
+        }
+        let near = ui.clamp01(h.abs() / 60.0)
+        let hh = 2.0 + h.abs()
+        let y = if h >= 0.0 { 420.0 - hh } else { 420.0 }
+        let x = lerp(u * 960.0, 480.0, out)
+        box(mut st, x - 3.2, y, 6.4, hh, bloodshot.mix_color(red(), cream(), near * 0.5), (0.35 + 0.65 * near) * smooth(0.0, 0.25, b))
+    }
+    let first = 1.0 - smooth(3.6, 3.95, b)
+    w.your.draw_with(mut st, bloodshot.DisplaySpot { x: 480.0, y: 262.0, ink: red(), alpha: first }) { i, m =>
+        bloodshot.MaskedRise { since_s: (b - 1.0) * 0.5, travel_em: 0.35, gap_s: 0.022 }.pose(i, m, 84.0)
+    }
+    if b < 4.0 { return }
+    let a = 1.0 - out
+    w.has.draw_with(mut st, bloodshot.DisplaySpot { x: 480.0, y: 112.0, ink: red(), alpha: a }) { i, m =>
+        bloodshot.MaskedRise { since_s: (b - 4.0) * 0.5, travel_em: 0.35, gap_s: 0.02 }.pose(i, m, 60.0)
+    }
+    // The word sits on the trace: each letter is thrown up as the beat passes under it.
+    let head = if b >= 6.0 { (b - 6.0) * 0.86 } else { (b - 4.0) * 0.86 - 0.3 }
+    let left = 480.0 - w.pulse.width_pt * 0.5
+    w.pulse.draw_with(mut st, bloodshot.DisplaySpot { x: 480.0, y: 322.0, ink: red(), alpha: a }) { i, m =>
+        let u = (left + w.pulse.cluster_mid_x(i)) / 960.0
+        let kick = trace((u - head) * 4.5)
+        let land = bloodshot.WordLanding { since_s: (b - 4.5) * 0.5, from_scale: 1.5, response_s: 0.34 }.pose(i, m, 200.0)
+        land.then(bloodshot.GlyphPose { dy: -kick * 34.0, sy: 1.0 + kick * 0.34 })
+    }
+}
+
+// ---- 2. Five vitals ---------------------------------------------------------------------------
+
+priv fn letters(u: f32, i: u64, m: u64) -> bloodshot.GlyphPose {
+    bloodshot.WordLanding { since_s: u * 0.5, from_scale: 1.42, gap_s: 0.014, response_s: 0.28, damping: 0.8 }.pose(i, m, 270.0)
+}
+
+priv fn cpu(w: Words, u: f32, mut st: bloodshot.Stage) {
+    // Sixteen threads, new load on every sixteenth note.
+    let step = std.f32.floor(u * 4.0)
+    let f = soft(u * 4.0 - step, 0.9)
+    for i in 0u64..16u64 {
+        let x = i.to_f32()
+        let a = 0.25 + 0.7 * hash(x + step * 17.0)
+        let c = 0.25 + 0.7 * hash(x + (step + 1.0) * 17.0)
+        let h = lerp(a, c, f) * 500.0 * soft(u + 0.1, 0.5)
+        box(mut st, x * 60.0 + 3.0, 540.0 - h, 54.0, h, vital(0), 0.20)
+        box(mut st, x * 60.0 + 3.0, 540.0 - h, 54.0, 5.0, vital(0), 0.95)
+    }
+    let word = w.vitals[0]
+    word.draw_with(mut st, bloodshot.DisplaySpot { x: 480.0, y: 372.0, ink: cream() }) { i, m => letters(u, i, m) }
+    let n = (soft(held(u), 1.5) * 87.0 + 0.5).to_u64()
+    number(w, mut st, "$n%", 910.0, 96.0, 1.0, cream(), 1.0)
+}
+
+priv fn memory(w: Words, u: f32, mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>) {
+    let word = w.vitals[1]
+    let at = bloodshot.DisplaySpot { x: 480.0, y: 372.0, ink: vital(1) }
+    // The word fills up like a tank, with the level drawn across the frame.
+    let level = lerp(384.0, 236.0, snap(u - 0.15, 1.5))
+    box(mut st, 0.0, level, 960.0, 540.0 - level, vital(1), 0.10)
+    box(mut st, 0.0, level - 1.0, 960.0, 2.0, vital(1), 0.9)
+    word.draw_with(mut st, bloodshot.DisplaySpot { alpha: 0.26, ..at }) { i, m => letters(u, i, m) }
+    let n = (soft(held(u) - 0.15, 1.5) * 64.0 + 0.5).to_u64()
+    number(w, mut st, "${n}GB", 910.0, 96.0, 1.0, cream(), 1.0)
+    st.layer_begin(v, bloodshot.gpu.LayerTransform {})
+    mask(mut st, -10.0, level, 980.0, 560.0 - level)
+    word.draw_with(mut st, at) { i, m => letters(u, i, m) }
+    st.layer_end(v)
+}
+
+priv fn gpu(w: Words, u: f32, mut st: bloodshot.Stage) {
+    let heat = smooth(0.2, 1.8, u)
+    // Heat comes off the letters in columns.
+    for i in 0u64..40u64 {
+        let x = i.to_f32()
+        let r = hash(x * 3.1)
+        let rise = u * (0.5 + r) + hash(x)
+        let p = rise - std.f32.floor(rise)
+        let px = 250.0 + 460.0 * hash(x * 7.7) + std.f32.sin(p * 9.0 + x) * 10.0
+        box(mut st, px, 330.0 - p * 340.0, 3.0, 40.0 + 60.0 * r, vital(2), (1.0 - p) * p * 2.6 * heat)
+    }
+    let hot = bloodshot.mix_color(vital(2), rgb(255u8, 244u8, 255u8), heat * 0.85)
+    let word = w.vitals[2]
+    word.draw_with(mut st, bloodshot.DisplaySpot { x: 480.0, y: 372.0, ink: vital(2), top_ink: .Some(hot) }) { i, m =>
+        // They swell as they heat. A shake here would strobe.
+        let k = heat * (1.0 + 0.3 * i.to_f32())
+        letters(u, i, m).then(bloodshot.GlyphPose { sy: 1.0 + 0.05 * k, dy: -5.0 * k })
+    }
+    let n = 31 + (smooth(0.2, 1.8, held(u)) * 50.0 + 0.5).to_u64()
+    number(w, mut st, "$n°C", 910.0, 96.0, 1.0, cream(), 1.0)
+}
+
+priv fn disk(w: Words, u: f32, mut st: bloodshot.Stage) {
+    // Blocks written in order, sector by sector.
+    let done = smooth(0.0, 1.9, u) * 576.0
+    for i in 0u64..576u64 {
+        let k = i.to_f32()
+        if k > done { break }
+        let col = (i % 32).to_f32()
+        let row = (i / 32).to_f32()
+        let fresh = std.f32.exp(-(done - k) / 26.0)
+        box(mut st, col * 30.0 + 2.0, row * 30.0 + 2.0, 26.0, 26.0, vital(3), 0.07 + 0.09 * hash(k) + 0.8 * fresh)
+    }
+    let word = w.vitals[3]
+    word.draw_with(mut st, bloodshot.DisplaySpot { x: 480.0, y: 372.0, ink: cream() }) { i, m => letters(u, i, m) }
+    let n = (soft(held(u), 1.5) * 539.0 + 0.5).to_u64()
+    number(w, mut st, "${n}MB/s", 910.0, 96.0, 1.0, cream(), 1.0)
+}
+
+priv fn network(w: Words, u: f32, mut st: bloodshot.Stage) {
+    for i in 0u64..44u64 {
+        let k = i.to_f32()
+        let speed = 1.1 + 1.5 * hash(k * 1.7)
+        let p = u * speed + hash(k * 9.1) * 1.4
+        let q = p - std.f32.floor(p)
+        let y = std.f32.floor(hash(k * 5.3) * 36.0) * 15.0 + 6.0
+        let len = 50.0 + 150.0 * hash(k * 2.3)
+        let left = i % 3 == 0
+        let x = if left { 1100.0 - q * 1400.0 } else { -240.0 + q * 1400.0 }
+        box(mut st, x, y, len, 3.0, vital(4), 0.22 + 0.4 * hash(k))
+        box(mut st, if left { x } else { x + len - 8.0 }, y - 1.0, 8.0, 5.0, cream(), 0.85)
+    }
+    let word = w.vitals[4]
+    word.draw_with(mut st, bloodshot.DisplaySpot { x: 480.0, y: 362.0, ink: vital(4) }) { i, m =>
+        bloodshot.WordLanding {
+            since_s: u * 0.5, from_scale: 1.0, from_track_em: 0.30, gap_s: 0.0, response_s: 0.44
+            damping: 0.9
+        }.pose(i, m, 200.0)
+    }
+    let n = (soft(held(u), 1.5) * 94.0 + 0.5).to_u64()
+    number(w, mut st, "${n}MB/s", 910.0, 96.0, 1.0, cream(), 1.0)
+}
+
+/// The five bars collect at the foot of the frame, one per vital.
+priv fn collect(b: f32, mut st: bloodshot.Stage) {
+    for i in 0u64..5u64 {
+        let u = b - 8.0 - i.to_f32() * 2.0 - 1.0
+        if u <= 0.0 { continue }
+        heart_bar(mut st, i, 480.0, 470.0, 62.0, 0.0, snap(u, 0.6), vital(i), 1.0)
+    }
+}
+
+// ---- 3. One screen ----------------------------------------------------------------------------
+
+priv fn screen(w: Words, b: f32, t_ns: u64, mut st: bloodshot.Stage) {
+    let u = b - 18.0
+    // Start inside the processor chart and pull straight back to the whole dashboard.
+    let k = soft(u - 0.2, 3.6)
+    let z = std.f32.exp(lerp(std.f32.ln(2.9), std.f32.ln(0.76), k))
+    let push = 1.0 + 0.005 * u
+    let zz = z * push
+    let fx = lerp(0.60, 0.5, k)
+    let fy = lerp(0.085, 0.5, k)
+    let cy = lerp(270.0, 322.0, k)
+    let r = ui.Rect.new(480.0 - 960.0 * zz * fx, cy - 540.0 * zz * fy, 960.0 * zz, 540.0 * zz)
+    st.video_clipped(w.tui, bloodshot.ms(3500) + t_ns, r, ui.Rect.new(0.0, 0.0, 960.0, 540.0), 1.0, false)
+    let edge = rgb(90u8, 60u8, 66u8)
+    box(mut st, r.x - 1.0, r.y - 1.0, r.w + 2.0, 1.0, edge, k)
+    box(mut st, r.x - 1.0, r.y + r.h, r.w + 2.0, 1.0, edge, k)
+    box(mut st, r.x - 1.0, r.y, 1.0, r.h, edge, k)
+    box(mut st, r.x + r.w, r.y, 1.0, r.h, edge, k)
+    w.screen.draw_with(mut st, bloodshot.DisplaySpot { x: 480.0, y: 76.0, ink: red() }) { i, m =>
+        bloodshot.WordLanding { since_s: (b - 20.5) * 0.5, from_scale: 1.0, from_track_em: 0.10, from_dy_pt: -30.0, response_s: 0.36, gap_s: 0.012 }.pose(i, m, 62.0)
+    }
+}
+
+// ---- 4. Why -----------------------------------------------------------------------------------
+
+priv fn slow(w: Words, b: f32, mut st: bloodshot.Stage) {
+    let u = b - 27.0
+    w.why.draw_with(mut st, bloodshot.DisplaySpot { x: 480.0, y: 150.0, ink: cream() }) { i, m =>
+        bloodshot.MaskedRise { since_s: u * 0.5, travel_em: 0.4, gap_s: 0.016 }.pose(i, m, 74.0)
+    }
+    // Each letter takes twice as long to arrive as the one before it.
+    w.slow.draw_with(mut st, bloodshot.DisplaySpot { x: 480.0, y: 420.0, ink: red() }) { i, _ =>
+        let k = i.to_f32()
+        let go = ui.clamp01((u - 0.55) / (0.35 + 0.62 * k))
+        let e = 1.0 - (1.0 - go) * (1.0 - go)
+        let off = -470.0 * (1.0 - e)
+        bloodshot.GlyphPose { dy: off, sy: 1.0 + 0.3 * (1.0 - go), alpha: if u > 0.55 { 1.0 } else { 0.0 } }
+    }
+}
+
+priv fn mono(face: bloodshot.FaceTable, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, key: str, text: str, x: f32, y: f32, size: f32, ink: ui.Color, a: f32) {
+    if a <= 0.02 || text.len() == 0 { return }
+    face.type_line(mut v, mut st, key, text, x, y, bloodshot.TypeStyle.new(size, MONO, ui.Color { r: ink.r, g: ink.g, b: ink.b, a: ui.clamp01(a) }), 1.0, 0)
+}
+
+priv fn answer(w: Words, b: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let u = b - 31.0
+    let cmd = "systole why"
+    let n = std.num.min<u64>((std.num.max<f32>(u - 0.2, 0.0) * 11.0).to_u64(), cmd.len())
+    let up = 60.0 * soft(u - 1.5, 0.7)
+    let y = 226.0 - up
+    mono(w.mono, mut v, mut st, "prompt", "$$", 120.0, y, 36.0, red(), 1.0)
+    mono(w.mono, mut v, mut st, "cmd", cmd[0..n], 163.2, y, 36.0, cream(), smooth(0.27, 0.45, u))
+    if u < 1.5 { box(mut st, 163.2 + n.to_f32() * 21.6 + 3.0, y + 4.0, 18.0, 38.0, red(), 1.0) }
+    let one = smooth(1.55, 1.7, u)
+    box(mut st, 122.0, 264.0, 18.0, 18.0, red(), one)
+    mono(w.mono, mut v, mut st, "a1", "The processor is full", 163.2, 248.0, 36.0, red(), one)
+    let two = smooth(2.0, 2.15, u)
+    mono(w.mono, mut v, mut st, "a2", "86% busy. Biggest users:", 163.2, 312.0, 24.0, cream(), two * 0.75)
+    box(mut st, 163.2 + 25.0 * 14.4 - 7.0, 310.0, 10.0 * 14.4 + 14.0, 36.0, cream(), if u > 2.5 { 1.0 } else { 0.0 })
+    let on = if u > 2.5 { ground() } else { cream() }
+    mono(w.mono, mut v, mut st, "a3", "ffmpeg 84%", 163.2 + 25.0 * 14.4, 312.0, 24.0, on, two)
+}
+
+// ---- 5. Three places --------------------------------------------------------------------------
+
+priv fn place(w: Words, b: f32, t_ns: u64, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let i = std.num.min<u64>(((b - 35.0) / 2.0).to_u64(), 2)
+    let u = b - 35.0 - i.to_f32() * 2.0
+    let rise = 60.0 * (1.0 - soft(u + 0.12, 0.7))
+    let s = 1.0 + 0.02 * u
+    if i == 0 {
+        st.video_clipped(w.tui, t_ns - bloodshot.ms(9000), ui.Rect.new(480.0 - 480.0 * s, 24.0 + rise, 960.0 * s, 540.0 * s), ui.Rect.new(0.0, 0.0, 960.0, 540.0), 1.0, false)
+    } else if i == 1 {
+        st.image_clipped(1u32, ui.Rect.new(480.0 - 480.0 * s, 24.0 + rise, 960.0 * s, 600.0 * s), ui.Rect.new(0.0, 0.0, 960.0, 540.0), 1.0, false)
+    } else {
+        let lines = [
+            "$$ systole status --json", "{", "  \"count\": 14,", "  \"running\": 31,"
+            "  \"vitals\": [989, 440, 0, 280549801, 40925],", "  \"gpus\": [{", "    \"name\": \"GeForce RTX 5070 Ti\","
+            "    \"used\": 2103771136,", "    \"total\": 17094934528,", "    \"temp10\": 330", "  }],"
+        ]
+        for k in 0..lines.len() {
+            mono(w.mono, mut v, mut st, "j$k", lines[k], 90.0, 34.0 + rise + k.to_f32() * 34.0, 22.0,
+                 if k == 0 { cream() } else { red() }, smooth(0.0, 0.08, u - k.to_f32() * 0.07) * 0.8)
+        }
+    }
+    st.layer_begin(v, bloodshot.gpu.LayerTransform {})
+    shade(mut st, 170.0, 400.0, 0.0, 0.95)
+    shade(mut st, 400.0, 540.0, 0.95, 1.0)
+    w.in_your.draw(mut st, bloodshot.DisplaySpot { x: 480.0, y: 338.0, ink: cream(), alpha: smooth(-0.05, 0.1, if i == 0 { u } else { 1.0 }) })
+    w.places[i].draw_with(mut st, bloodshot.DisplaySpot { x: 480.0, y: 482.0, ink: red() }) { k, m =>
+        bloodshot.MaskedRise { since_s: u * 0.5 + 0.02, travel_em: 0.3, gap_s: 0.010, response_s: 0.26 }.pose(k, m, 170.0)
+    }
+    st.layer_end(v)
+}
+
+// ---- 6. One binary, no root -------------------------------------------------------------------
+
+priv fn claims(w: Words, b: f32, mut st: bloodshot.Stage) {
+    if b < 43.0 {
+        let u = b - 41.0
+        w.one.draw_with(mut st, bloodshot.DisplaySpot { x: 480.0, y: 318.0, ink: red() }) { i, m =>
+            bloodshot.WordLanding { since_s: u * 0.5, from_scale: 1.0, from_track_em: 0.5, stagger: .CenterOut, gap_s: 0.0, response_s: 0.40, damping: 0.74 }.pose(i, m, 150.0)
+        }
+        return
+    }
+    let u = b - 43.0
+    let full = w.no.width_pt + 40.0 + w.root.width_pt
+    let x0 = 480.0 - full * 0.5
+    w.no.draw_with(mut st, bloodshot.DisplaySpot { x: x0, align: 0.0, y: 330.0, ink: red() }) { i, m => letters(u, i, m) }
+    // The word loses its footing and drops out of the frame.
+    w.root.draw_with(mut st, bloodshot.DisplaySpot { x: x0 + w.no.width_pt + 40.0, align: 0.0, y: 330.0, ink: red() }) { i, m =>
+        let k = i.to_f32()
+        let f = std.num.max<f32>(u - 0.95 - 0.09 * k, 0.0)
+        letters(u, i, m).then(bloodshot.GlyphPose { dy: 760.0 * f * f, rot_rad: (0.5 - 0.42 * k) * f * 1.6 })
+    }
+}
+
+// ---- 7. The heart -----------------------------------------------------------------------------
+
+priv fn finale(w: Words, b: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let away = 1.0 - smooth(53.0, 53.9, b)
+    let merge = smooth(47.0, 47.3, b)
+    let squeeze: f32 = 0.0
+    for k in 0u64..4u64 { squeeze += beat(b - 47.0 - 2.0 * k.to_f32()) }
+    let settle = soft(b - 47.9, 0.9)
+    let size = lerp(330.0, 216.0, settle) * (1.0 + 0.10 * squeeze)
+    let cy = lerp(270.0, 180.0, settle)
+    for i in 0u64..5u64 {
+        let u = b - 45.25 - 0.25 * i.to_f32()
+        if u <= 0.0 { continue }
+        let land = snap(u, 0.55)
+        let ink = bloodshot.mix_color(vital(i), red(), merge)
+        let hot = bloodshot.mix_color(ink, cream(), ui.clamp01(squeeze) * 0.16)
+        heart_bar(mut st, i, 480.0, cy, size, (1.0 - land) * 420.0, 1.0, hot, away)
+    }
+    w.name.draw_with(mut st, bloodshot.DisplaySpot { x: 480.0, y: 396.0, ink: cream(), alpha: away }) { i, m =>
+        bloodshot.MaskedRise { since_s: (b - 48.2) * 0.5, travel_em: 0.35, gap_s: 0.03 }.pose(i, m, 120.0)
+    }
+    let link = "github.com/kyledickey/systole"
+    let a = smooth(49.5, 49.9, b) * away
+    mono(w.mono, mut v, mut st, "link", link, 480.0 - link.len().to_f32() * 0.6 * 20.0 * 0.5, 438.0, 20.0, red(), a)
+}
+
+impl bloodshot.Painter for Words {
+    fn draw(w: Words, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let b = bloodshot.secs(sample.t_ns) * 2.0
+        let root = v.style(ui.Style { bg: .Some(ground()) })
+        v.stack("root", ui.Box { style: root, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            if b < 8.0 { pulse(w, b, mut stage) }
+            else if b < 18.0 {
+                let i = ((b - 8.0) / 2.0).to_u64()
+                let u = b - 8.0 - i.to_f32() * 2.0
+                match i {
+                    0 => cpu(w, u, mut stage)
+                    1 => memory(w, u, mut stage, v)
+                    2 => gpu(w, u, mut stage)
+                    3 => disk(w, u, mut stage)
+                    _ => network(w, u, mut stage)
+                }
+                collect(b, mut stage)
+            }
+            else if b < 27.0 { screen(w, b, sample.frame * 16_666_667u64, mut stage) }
+            else if b < 31.0 { slow(w, b, mut stage) }
+            else if b < 35.0 { answer(w, b, mut stage, mut v) }
+            else if b < 41.0 { place(w, b, sample.frame * 16_666_667u64, mut stage, mut v) }
+            else if b < 45.0 { claims(w, b, mut stage) }
+            else { finale(w, b, mut stage, mut v) }
+
+            let busy = (b >= 18.0 && b < 27.0) || (b >= 35.0 && b < 39.0)
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                bloom_threshold: 0.42
+                bloom_radius_px: 40.0
+                bloom_intensity: if busy { 0.06 } else { 0.34 }
+                halation_intensity: if busy { 0.05 } else { 0.22 }
+                vignette: if busy { 0.10 } else { 0.26 }, grain: 0.014
+                ambient_rgb: rgb(30u8, 7u8, 11u8), ambient_strength: 0.55, ambient_radius: 0.8
+            })
+        }
+    }
+}
+
+// ---- Sound ------------------------------------------------------------------------------------
+
+priv fn at(b: f64) -> u64 { (b * 500_000_000.0).to_u64() }
+
+priv fn soundtrack() -> audio.Buffer {
+    let len = at(54.0)
+    let sc = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_minor(), len)
+    // Heartbeats, bare at each end of the film.
+    for x in [0.0f64, 2.0, 4.0, 6.0, 47.0, 49.0, 51.0] {
+        sc.boom(audio.BoomSpec { at_ns: at(x), midi: 29.0, decay_ms: 420.0, grit: 0.25, room: 0.35, vel: 0.95 })
+        sc.boom(audio.BoomSpec { at_ns: at(x + 0.5), midi: 32.0, decay_ms: 260.0, grit: 0.15, room: 0.35, vel: 0.62 })
+    }
+    let kit = audio.Rack.braun_kit().punch(0.9)
+    let sub = audio.Rack.warm_analog_sub().grit(0.55)
+    // Bars 3 to 6: the five vitals and the pull back.
+    sc.drums(kit, .Kick, 3u32, 6u32, "x...x...x...x...", "X...x...X...x...")
+    sc.drums(kit, .ClosedHat, 3u32, 6u32, "..x...x...x...x.", "..7...7...7...8.")
+    sc.drums(kit, .ClosedHat, 3u32, 6u32, "x...x..xx...x..x", "3...3..23...3..4")
+    sc.drums(kit, .Clap, 3u32, 6u32, "....x.......x...", "....7.......8...")
+    sc.bass(sub, 3u32, 3u32, "1.11..1.1.11..13", "8.67..7.8.67..77", 1, 0.0)
+    sc.bass(sub, 4u32, 4u32, "6.66..6.6.66..67", "8.67..7.8.67..77", 0, 0.0)
+    sc.bass(sub, 5u32, 5u32, "4.44..4.4.44..45", "8.67..7.8.67..77", 1, 0.0)
+    sc.bass(sub, 6u32, 6u32, "5.55..5.5.55..57", "8.67..7.8.67..77", 1, 0.0)
+    let glass = audio.Rack.glass_fm_pluck().bright(0.6)
+    sc.pluck(glass, 3u32, 6u32, "1.3.5.8.5.3.1.5.", "7.5.6.7.5.5.6.6.", 4)
+    // Bars 9 to 11: three places, two claims.
+    sc.drums(kit, .Kick, 9u32, 11u32, "............x...", "............x...")
+    sc.drums(kit, .Kick, 10u32, 11u32, "x...x...x.......", "X...x...X.......")
+    sc.drums(kit, .Clap, 10u32, 11u32, "....x.......x...", "....7.......8...")
+    sc.drums(kit, .ClosedHat, 10u32, 11u32, "..x...x...x...x.", "..7...7...7...8.")
+    sc.bass(sub, 10u32, 10u32, "6.66..6.6.66..67", "8.67..7.8.67..77", 0, 0.0)
+    sc.bass(sub, 11u32, 11u32, "5.55..5.5.55....", "8.67..7.8.67....", 1, 0.0)
+    sc.pluck(glass, 10u32, 11u32, "1.3.5.8.5.3.1.5.", "7.5.6.7.5.5.6.6.", 4)
+    // Swells into the drop, the question and the heart.
+    sc.riser_ns(audio.Rack.tension_riser(), at(5.0), at(8.0), -11.0)
+    sc.riser_ns(audio.Rack.tension_riser(), at(33.4), at(35.0), -13.0)
+    sc.boom(audio.BoomSpec { at_ns: at(27.0), midi: 26.0, decay_ms: 1500.0, grit: 0.35, room: 0.7, vel: 0.9 })
+    // SLOW: each letter lands later and lower than the last.
+    for i in 0u64..5u64 {
+        let k = i.to_f64()
+        let low = 62.0 - 3.0 * i.to_f32()
+        sc.glass(audio.GlassSpec { at_ns: at(27.9 + 0.62 * k), midi: low, vel: 0.8, decay_mul: 2.0 })
+        sc.boom(audio.BoomSpec { at_ns: at(27.9 + 0.62 * k), midi: low - 31.0, decay_ms: 300.0, grit: 0.3, room: 0.5, vel: 0.6 })
+    }
+    // Bar 7 thins out before the question.
+    sc.drums(kit, .Kick, 7u32, 7u32, "x.......x.......", "X.......7.......")
+    sc.bass(sub, 7u32, 7u32, "1~~~....1~~~....", "8.......6.......", 1, 0.0)
+    sc.pluck(glass, 7u32, 7u32, "8...5...3...", "6...5...4...", 4)
+    for i in 0u64..5u64 {
+        let deg = [62.0f32, 65.0, 69.0, 72.0, 77.0][i]
+        sc.glass(audio.GlassSpec { at_ns: at(45.25 + 0.25 * i.to_f64()), midi: deg, vel: 0.75, pan: -0.5 + 0.25 * i.to_f32() })
+    }
+    for n in [50.0f32, 57.0, 62.0, 65.0, 69.0] {
+        sc.glass(audio.GlassSpec { at_ns: at(47.0), midi: n, vel: 0.5, decay_mul: 3.0 })
+        sc.glass(audio.GlassSpec { at_ns: at(49.0), midi: n + 12.0, vel: 0.22, decay_mul: 3.0 })
+    }
+
+    let tr = audio.sfx.Track.new(len, 48000u32)
+    tr.mix_buffer(sc.bounce_raw(audio.KitBank.empty()), 0, -4.0)
+    for x in [8.0f64, 10.0, 12.0, 14.0, 16.0, 18.0, 35.0, 37.0, 39.0, 41.0, 43.0] {
+        tr.add_cinema_impact(x * 0.5, 1.0, -11.0)
+    }
+    tr.add_cinema_impact(23.5, 0.8, -7.0)
+    for i in 0u64..5u64 { tr.add_harmonic_tick(0.5 * (9.0 + 2.0 * i.to_f64()), 520.0 + 90.0 * i.to_f64(), 0.0, -17.0) }
+    tr.whoosh(at(18.1), 900.0, 1800.0, 260.0, -0.3, 0.3, .Accent)
+    for i in 0u64..11u64 { tr.key_press(at(31.2 + i.to_f64() / 11.0), -0.2 + 0.03 * i.to_f32(), .Hero) }
+    tr.lock_hit(at(32.5), 220.0, 0.0, .Hero)
+    tr.lock_hit(at(33.5), 330.0, 0.1, .Hero)
+    tr.whoosh(at(43.95), 520.0, 900.0, 140.0, 0.1, 0.4, .Accent)
+    let out = tr.master_clean(-14.5, -1.5)
+    // Clean edges: 5 ms in, 700 ms out.
+    let n = out.samples.len()
+    for i in 0..n {
+        let from_end = (n - 1 - i).to_f32() / 67200.0
+        out.samples[i] = out.samples[i] * ui.clamp01(i.to_f32() / 480.0) * ui.clamp01(from_end)
+    }
+    out
+}
+
+// ---- Film -------------------------------------------------------------------------------------
+
+priv fn line(text: str, size: f32) -> bloodshot.DisplayLine needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    bloodshot.DisplayLine.shape(text, bloodshot.DisplayFace { slot: SERIF, size_pt: size, tracking_em: -0.012 })?
+}
+
+priv fn build(tui: bloodshot.VideoPlate, wav: str) -> bloodshot.Scene<Words> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let _ = bloodshot.register_font_file("${DIR}serif.ttf", SERIF)
+    let _ = bloodshot.register_font_file("${DIR}mono.ttf", MONO)
+    let .Some(mono) = bloodshot.FaceTable.measure(MONO) else { fail bloodshot.err(bloodshot.ErrorKind.Host, "cannot measure ${DIR}mono.ttf") }
+    let vitals: Vec<bloodshot.DisplayLine> = []
+    for s in ["CPU", "MEMORY", "GPU", "DISK", "NETWORK"] {
+        let size: f32 = if s == "MEMORY" { 248.0 } else if s == "NETWORK" { 216.0 } else { 300.0 }
+        vitals.push(line(s, size)?)
+    }
+    let places: Vec<bloodshot.DisplayLine> = []
+    for s in ["TERMINAL", "BROWSER", "SCRIPTS"] { places.push(line(s, 176.0)?) }
+    bloodshot.write_wav_i16(wav, soundtrack())?
+    let cuts: Vec<u64> = []
+    for x in [8.0f64, 10.0, 12.0, 14.0, 16.0, 18.0, 27.0, 31.0, 35.0, 37.0, 39.0, 41.0, 43.0, 45.0] { cuts.push(at(x)) }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Pulse")
+    seq.seek(at(8.0))
+    let _ = seq.beat("Vitals")
+    seq.seek(at(18.0))
+    let _ = seq.beat("Screen")
+    seq.seek(at(27.0))
+    let _ = seq.beat("Why")
+    seq.seek(at(35.0))
+    let _ = seq.beat("Places")
+    seq.seek(at(45.0))
+    let _ = seq.beat("Heart")
+    seq.seek(at(54.0))
+    bloodshot.Scene<Words> {
+        title: "systole", duration_ns: at(54.0), tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec { shutter_samples: bloodshot.SubSamples(4u8), ..bloodshot.CanvasSpec.hd1080p60() }
+        rig: Words {
+            your: line("YOUR COMPUTER", 100.0)?, has: line("HAS A", 74.0)?, pulse: line("PULSE", 236.0)?
+            vitals: move vitals, digits: line(DIGITS, 74.0)?
+            screen: line("ALL ON ONE SCREEN", 66.0)?
+            why: line("WHY IS IT", 84.0)?, slow: line("SLOW?", 330.0)?
+            places: move places, in_your: line("IN YOUR", 50.0)?
+            one: line("ONE BINARY.", 168.0)?, no: line("NO", 240.0)?, root: line("ROOT", 240.0)?
+            name: line("systole", 132.0)?
+            mono: move mono, tui
+        }
+        cuts: move cuts
+        fonts: [
+            bloodshot.FontSpec { slot: SERIF, spec: "${DIR}serif.ttf" }
+            bloodshot.FontSpec { slot: MONO, spec: "${DIR}mono.ttf" }
+        ]
+        images: [bloodshot.ImageSpec { slot: 1u32, path: "${DIR}web.png" }]
+        audio: [bloodshot.AudioClip.single(wav)]
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        let params = try { bloodshot.FilmParams.parse(std.os.args())? } catch { u => return cli.report(u) }
+        try {
+            params.apply_cli_overrides()?
+            match params.finish()? {
+                .Some(opts) => {
+                    let tui = bloodshot.VideoSource.open("${DIR}tui.mp4")?
+                    let code: Result<u8, bloodshot.Error> = try { .Ok(bloodshot.run_scene_cli(build(tui.plate(), "${DIR}sound.wav")?, opts)) } catch { e => .Err(e) }
+                    tui.close()
+                    match code { .Ok(c) => c, .Err(e) => { std.sys.Stdio.eprintln("systole: ${e.detail}"); 1u8 } }
+                }
+                .None => 0u8
+            }
+        } catch { e => { std.sys.Stdio.eprintln("systole: ${e.detail}"); 1u8 } }
+    }
+}
