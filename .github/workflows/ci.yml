@@ -42,15 +42,23 @@ jobs:
           ./systole doctor
       - name: Web server access rules
         run: tests/serve_test.py
+      - name: Containers from a made-up engine
+        run: tests/engine_test.py
+      - name: The dashboard opens
+        run: tests/dashboard_test.py
 
   macos:
-    name: macOS arm64 (experimental)
+    name: macOS arm64
     runs-on: macos-15
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-blood
-      - run: blood test
+      - name: Check, lint and test
+        run: |
+          blood check
+          blood lint
+          blood test
       - run: blood build -o systole
       - name: Read this machine
         run: |
@@ -63,4 +71,23 @@ jobs:
           # The busy process must read as about one whole core.
           ./systole top yes --json | python3 -c 'import json, sys; t = json.load(sys.stdin); print(t); assert 50 < t[0]["cpu_percent"] <= 110'
           kill %1
+          # Every core, the disk, the network, a socket we opened, and processes of other users with their memory.
+          python3 -c '
+          import json, os, socket, subprocess
+          s = socket.create_server(("127.0.0.1", 0))
+          f = json.loads(subprocess.check_output(["./systole", "status", "--json"]))
+          port = ":%d" % s.getsockname()[1]
+          mine = [l for l in f["links"] if l["listening"] and l["local"].endswith(port)]
+          assert [l["pid"] for l in mine] == [os.getpid()], mine
+          assert len(f["cpu"]) == f["cores"] + 1 and f["disks"] and f["networks"] and f["mounts"] and f["units"]
+          assert next(t for t in f["tasks"] if t["pid"] == 1)["rss"] > 0'
+          ./systole services --limit 10
+          ./systole net --limit 5
+          ./systole disks
           ./systole doctor
+      - name: Web server access rules
+        run: tests/serve_test.py
+      - name: Containers from a made-up engine
+        run: tests/engine_test.py
+      - name: The dashboard opens
+        run: tests/dashboard_test.py

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs a real `systole serve` and checks who may see and do what. Linux only.
+"""Runs a real `systole serve` and checks who may see and do what.
 
     blood build -o systole && tests/serve_test.py
 """
