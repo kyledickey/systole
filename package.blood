@@ -3,6 +3,16 @@ Package {
     version: "0.1.0"
     entry: "systole.main"
     deps: [Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }]
-    ffi: Ffi { symbols: ["sysconf", "statvfs", "socket", "send", "recv", "kill", "setpriority", "dlopen", "dlsym", "@indirect", "getpid", "isatty", "chmod", "web_*", "mach_host_self", "host_statistics*", "proc_listpids", "proc_pidinfo", "sysctlbyname", "getpagesize", "GetSystemTimes", "GlobalMemoryStatusEx", "GetActiveProcessorCount", "CreateToolhelp32Snapshot", "Process32*", "OpenProcess", "GetProcessTimes", "CloseHandle", "K32GetProcessMemoryInfo", "GetCurrentProcessId", "SetPriorityClass", "TerminateProcess", "pidfd_open", "pidfd_send_signal", "close"] }
+    ffi: Ffi {
+        symbols: [
+            "sysconf", "statvfs", "socket", "send", "recv", "kill", "setpriority", "dlopen",
+            "dlsym", "@indirect", "getpid", "isatty", "chmod", "web_*", "mach_host_self",
+            "host_statistics*", "proc_listpids", "proc_pidinfo", "sysctlbyname", "getpagesize",
+            "GetSystemTimes", "GlobalMemoryStatusEx", "GetActiveProcessorCount",
+            "CreateToolhelp32Snapshot", "Process32*", "OpenProcess", "GetProcessTimes",
+            "CloseHandle", "K32GetProcessMemoryInfo", "GetCurrentProcessId", "SetPriorityClass",
+            "TerminateProcess", "pidfd_open", "pidfd_send_signal", "close",
+        ]
+    }
     toolchain: "0.0.25"
 }
