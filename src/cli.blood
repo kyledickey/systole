@@ -104,7 +104,7 @@ priv fn verbs() -> Vec<Verb> {
             name: "serve",
             args: "",
             group: "Look",
-            about: "Open a live web page with a body map and hours of history",
+            about: "Open a live web page with hours of history",
             flags: "share control port hours interval no-open",
             more: "Only this computer can connect unless you add --share. Other devices then need the pairing\ncode it prints, and can only look unless you also add --control.\nHistory lives in memory and is gone when it stops.",
             examples: [
