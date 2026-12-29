@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/kyledickey/systole.svg)](https://bloodpkg.org/pkg/kyledickey/systole/)
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/images/banner-light.svg">
